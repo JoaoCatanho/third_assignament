@@ -15,6 +15,29 @@ FIG_DIR = "figures" # onde se guardam as figuras
 #  1. DADOS - BANK MARKETING (Joao)
 # =====================================================================
 
+BANK_NUM = ["age", "balance", "day", "duration", "campaign", "pdays", "previous"]
+BANK_CAT = ["job", "marital", "education", "default", "housing", "loan",
+            "contact", "month", "poutcome"]
+
+
+def load_bank(path):
+    """Le o bank.csv (separador ';') e separa entradas e alvo.
+
+    Devolve um dicionario com:
+      X        DataFrame (n x 16) com as entradas originais (inclui duration)
+      y        vetor numpy (n,) com 1 = subscreveu ('yes'), 0 = nao ('no')
+      num_cols lista das 7 variaveis numericas
+      cat_cols lista das 9 variaveis categoricas
+    """
+    df = pd.read_csv(path, sep=";")
+    esperadas = BANK_NUM + BANK_CAT + ["y"]
+    em_falta = set(esperadas) - set(df.columns)
+    if em_falta:
+        raise ValueError(f"Colunas em falta no ficheiro: {sorted(em_falta)}")
+    X = df[BANK_NUM + BANK_CAT].copy()
+    y = (df["y"] == "yes").astype(int).to_numpy()
+    return {"X": X, "y": y, "num_cols": list(BANK_NUM), "cat_cols": list(BANK_CAT)}
+
 # =====================================================================
 #  2. DADOS - CARDIOTOCOGRAPHY (Pedro)
 # =====================================================================
