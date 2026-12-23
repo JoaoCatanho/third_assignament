@@ -38,6 +38,19 @@ def load_bank(path):
     y = (df["y"] == "yes").astype(int).to_numpy()
     return {"X": X, "y": y, "num_cols": list(BANK_NUM), "cat_cols": list(BANK_CAT)}
 
+
+def describe_banco(B):
+    """Inspecao inicial do Bank (passo 1). Imprime e devolve um resumo."""
+    X, y = B["X"], B["y"]
+    n = len(X)
+    print(f"Observacoes: {n} | entradas: {X.shape[1]}")
+
+    nan_total = int(X.isna().sum().sum())
+    dup_total = int(X.assign(y=y).duplicated().sum())
+    print(f"Valores NaN: {nan_total} | linhas duplicadas: {dup_total}")
+
+    return {"n": n, "nan": nan_total, "duplicates": dup_total}
+
 # =====================================================================
 #  2. DADOS - CARDIOTOCOGRAPHY (Pedro)
 # =====================================================================
