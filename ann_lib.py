@@ -7,6 +7,7 @@ import time
 import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
+import os
 
 SEED = 42           # semente fixa pedida no enunciado
 FIG_DIR = "figures" # onde se guardam as figuras
@@ -68,6 +69,98 @@ def describe_banco(B):
 
     return {"n": n, "nan": nan_total, "duplicates": dup_total, "unknown": unknown, "pdays_neg": int(nunca.sum())}
 
+def plot_target_bank(B, guardar=True):
+    """Grafico de barras do alvo do Bank (passo 2), com contagens e %."""
+    y = B["y"]
+    contagens = [int(np.sum(y == 0)), int(np.sum(y == 1))]
+    fig, ax = plt.subplots(figsize=(5, 4))
+    barras = ax.bar(["no", "yes"], contagens, color=["0.6", "C3"])
+    for b, c in zip(barras, contagens):
+        ax.text(b.get_x() + b.get_width() / 2, c,
+                f"{c} ({100*c/len(y):.1f}%)", ha="center", va="bottom")
+    ax.set_ylabel("Numero de clientes")
+    ax.set_title("Bank: subscreveu o deposito?")
+    fig.tight_layout()
+    if guardar:
+        os.makedirs(FIG_DIR, exist_ok=True)
+        fig.savefig(os.path.join(FIG_DIR, "bank_alvo.png"), dpi=150)
+    plt.show()
+
+def plot_hist_bank(B, guardar=True):
+    """Histogramas das numericas do Bank, por classe (passo 2)."""
+    X, y = B["X"], B["y"]
+    fig, axs = plt.subplots(2, 4, figsize=(14, 6))
+    axs = axs.ravel()
+    for ax, c in zip(axs, B["num_cols"]):
+        v = X[c].to_numpy()
+        bins = np.linspace(v.min(), v.max(), 31)
+        ax.hist(v[y == 0], bins=bins, density=True, alpha=0.5, color="0.5", label="no")
+        ax.hist(v[y == 1], bins=bins, density=True, alpha=0.5, color="C3", label="yes")
+        ax.set_title(c)
+    axs[0].legend()
+    axs[-1].axis("off")
+    fig.tight_layout()
+    if guardar:
+        os.makedirs(FIG_DIR, exist_ok=True)
+        fig.savefig(os.path.join(FIG_DIR, "bank_hist.png"), dpi=150)
+    plt.show()
+
+def plot_cat_bank(B, guardar=True):
+    """Taxa de subscricao (%) por categoria, para cada categorica (passo 2)."""
+    X, y = B["X"], B["y"]
+    fig, axs = plt.subplots(3, 3, figsize=(15, 11))
+    for ax, c in zip(axs.ravel(), B["cat_cols"]):
+        taxa = pd.Series(y).groupby(X[c].to_numpy()).mean().sort_values()
+        ax.barh(taxa.index.astype(str), 100 * taxa.to_numpy(), color="C3")
+        ax.axvline(100 * y.mean(), color="k", ls="--", lw=1)
+        ax.set_title(c)
+        ax.set_xlabel("% subscreveu")
+    fig.tight_layout()
+    if guardar:
+        os.makedirs(FIG_DIR, exist_ok=True)
+        fig.savefig(os.path.join(FIG_DIR, "bank_categoricas.png"), dpi=150)
+    plt.show()
+
+def plot_corr_bank(B, guardar=True):
+    """Matriz de correlacao de Pearson: numericas + alvo (passo 2)."""
+    X, y = B["X"], B["y"]
+    nomes = B["num_cols"] + ["y"]
+    M = np.column_stack([X[B["num_cols"]].to_numpy(dtype=float), y])
+    R = np.corrcoef(M, rowvar=False)
+    fig, ax = plt.subplots(figsize=(7, 6))
+    im = ax.imshow(R, cmap="RdBu_r", vmin=-1, vmax=1)
+    ax.set_xticks(range(len(nomes)), nomes, rotation=45, ha="right")
+    ax.set_yticks(range(len(nomes)), nomes)
+    for i in range(len(nomes)):
+        for j in range(len(nomes)):
+            cor = "w" if abs(R[i, j]) > 0.6 else "k"
+            ax.text(j, i, f"{R[i, j]:.2f}", ha="center", va="center",
+                    fontsize=8, color=cor)
+    fig.colorbar(im, ax=ax, label="correlacao de Pearson")
+    ax.set_title("Bank: correlacoes (numericas e alvo)")
+    fig.tight_layout()
+    if guardar:
+        os.makedirs(FIG_DIR, exist_ok=True)
+        fig.savefig(os.path.join(FIG_DIR, "bank_corr.png"), dpi=150)
+    plt.show()
+    return R
+
+def outliers_bank(B):
+    """Conta outliers de cada numerica com a regra do IQR (passo 2)."""
+    X = B["X"]
+    n = len(X)
+    print(f"{'variavel':9s} {'Q1':>7} {'Q3':>7} {'lim_inf':>9} {'lim_sup':>9}  outliers")
+    res = {}
+    for c in B["num_cols"]:
+        v = X[c].to_numpy(dtype=float)
+        q1, q3 = np.percentile(v, [25, 75])
+        iqr = q3 - q1
+        lo, hi = q1 - 1.5 * iqr, q3 + 1.5 * iqr
+        k = int(np.sum((v < lo) | (v > hi)))
+        res[c] = k
+        print(f"{c:9s} {q1:7.0f} {q3:7.0f} {lo:9.1f} {hi:9.1f} {k:5d} ({100*k/n:.1f}%)")
+    return res
+
 # =====================================================================
 #  2. DADOS - CARDIOTOCOGRAPHY (Pedro)
 # =====================================================================
@@ -91,3 +184,31 @@ def describe_banco(B):
 # =====================================================================
 #  7. GRAFICOS
 # =====================================================================
+
+def draw_boxplot(ax, grupos, nomes, cores=None):
+    """Desenha caixas de bigodes (regra 1.5*IQR) sem usar plt.boxplot.
+
+    ax     eixo onde desenhar
+    grupos lista de vetores, uma caixa por vetor
+    nomes  lista com o nome de cada caixa (eixo x)
+    cores  lista opcional com a cor de cada caixa
+    """
+    for i, v in enumerate(grupos):
+        v = np.asarray(v, dtype=float)
+        q1, med, q3 = np.percentile(v, [25, 50, 75])
+        iqr = q3 - q1
+        lo, hi = q1 - 1.5 * iqr, q3 + 1.5 * iqr
+        dentro = v[(v >= lo) & (v <= hi)]
+        fora = v[(v < lo) | (v > hi)]
+        cor = cores[i] if cores else "C0"
+        x = i + 1
+        ax.add_patch(plt.Rectangle((x - 0.3, q1), 0.6, q3 - q1,
+                                   facecolor=cor, alpha=0.4, edgecolor="k"))
+        ax.plot([x - 0.3, x + 0.3], [med, med], color="k", lw=2)
+        ax.plot([x, x], [dentro.min(), q1], color="k")
+        ax.plot([x, x], [q3, dentro.max()], color="k")
+        ax.plot([x - 0.15, x + 0.15], [dentro.min()] * 2, color="k")
+        ax.plot([x - 0.15, x + 0.15], [dentro.max()] * 2, color="k")
+        ax.plot(np.full(len(fora), x), fora, "o", ms=3, mfc="none", mec="0.4")
+    ax.set_xticks(range(1, len(grupos) + 1), nomes)
+    ax.set_xlim(0.4, len(grupos) + 0.6)
