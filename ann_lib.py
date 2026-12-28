@@ -41,7 +41,7 @@ def load_bank(path):
 
 
 def describe_banco(B):
-    """Inspecao inicial do Bank (passo 1). Imprime e devolve um resumo."""
+    """Inspecao inicial do Bank. Imprime e devolve um resumo."""
     X, y = B["X"], B["y"]
     n = len(X)
     print(f"Observacoes: {n} | entradas: {X.shape[1]}")
@@ -70,7 +70,7 @@ def describe_banco(B):
     return {"n": n, "nan": nan_total, "duplicates": dup_total, "unknown": unknown, "pdays_neg": int(nunca.sum())}
 
 def plot_target_bank(B, guardar=True):
-    """Grafico de barras do alvo do Bank (passo 2), com contagens e %."""
+    """Grafico de barras do alvo do Bank, com contagens e %."""
     y = B["y"]
     contagens = [int(np.sum(y == 0)), int(np.sum(y == 1))]
     fig, ax = plt.subplots(figsize=(5, 4))
@@ -87,7 +87,7 @@ def plot_target_bank(B, guardar=True):
     plt.show()
 
 def plot_hist_bank(B, guardar=True):
-    """Histogramas das numericas do Bank, por classe (passo 2)."""
+    """Histogramas das numericas do Bank, por classe."""
     X, y = B["X"], B["y"]
     fig, axs = plt.subplots(2, 4, figsize=(14, 6))
     axs = axs.ravel()
@@ -106,7 +106,7 @@ def plot_hist_bank(B, guardar=True):
     plt.show()
 
 def plot_cat_bank(B, guardar=True):
-    """Taxa de subscricao (%) por categoria, para cada categorica (passo 2)."""
+    """Taxa de subscricao (%) por categoria, para cada categorica."""
     X, y = B["X"], B["y"]
     fig, axs = plt.subplots(3, 3, figsize=(15, 11))
     for ax, c in zip(axs.ravel(), B["cat_cols"]):
@@ -122,7 +122,7 @@ def plot_cat_bank(B, guardar=True):
     plt.show()
 
 def plot_corr_bank(B, guardar=True):
-    """Matriz de correlacao de Pearson: numericas + alvo (passo 2)."""
+    """Matriz de correlacao de Pearson: numericas + alvo."""
     X, y = B["X"], B["y"]
     nomes = B["num_cols"] + ["y"]
     M = np.column_stack([X[B["num_cols"]].to_numpy(dtype=float), y])
@@ -146,7 +146,7 @@ def plot_corr_bank(B, guardar=True):
     return R
 
 def outliers_bank(B):
-    """Conta outliers de cada numerica com a regra do IQR (passo 2)."""
+    """Conta outliers de cada numerica com a regra do IQR."""
     X = B["X"]
     n = len(X)
     print(f"{'variavel':9s} {'Q1':>7} {'Q3':>7} {'lim_inf':>9} {'lim_sup':>9}  outliers")
@@ -161,6 +161,12 @@ def outliers_bank(B):
         print(f"{c:9s} {q1:7.0f} {q3:7.0f} {lo:9.1f} {hi:9.1f} {k:5d} ({100*k/n:.1f}%)")
     return res
 
+def clean_bank(B):
+    """Tira duration e trata pdays = -1. Devolve um DataFrame novo."""
+    X = B["X"].drop(columns=["duration"])
+    X["contactado"] = (X["pdays"] != -1).astype(int)
+    X["pdays"] = X["pdays"].where(X["pdays"] != -1, 0)
+    return X
 # =====================================================================
 #  2. DADOS - CARDIOTOCOGRAPHY (Pedro)
 # =====================================================================
