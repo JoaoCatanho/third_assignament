@@ -49,7 +49,24 @@ def describe_banco(B):
     dup_total = int(X.assign(y=y).duplicated().sum())
     print(f"Valores NaN: {nan_total} | linhas duplicadas: {dup_total}")
 
-    return {"n": n, "nan": nan_total, "duplicates": dup_total}
+    print("\nNumericas (min, max, media):")
+    for c in B["num_cols"]:
+        print(f"  {c:9s} {X[c].min():>8} {X[c].max():>8} {X[c].mean():>10.1f}")
+
+    unknown = {c: int((X[c] == "unknown").sum()) for c in B["cat_cols"]}
+    print("\nCategoricas (n.o de categorias | 'unknown'):") # numero de unknowns
+    for c in B["cat_cols"]:
+        u = unknown[c]
+        print(f"  {c:9s} {X[c].nunique():3d} | {u:5d} ({100*u/n:.1f}%)")
+
+    nunca = X["pdays"] == -1
+    print(f"\npdays = -1 (nunca contactado): {nunca.sum()} ({100*nunca.mean():.1f}%)")
+    print(f"previous = 0: {(X['previous'] == 0).sum()}")
+    mesmos = (nunca == (X["poutcome"] == "unknown")).all()
+    print(f"poutcome 'unknown' sao os mesmos clientes: {mesmos}")
+    print(f"day dentro de 1..31: {X['day'].between(1, 31).all()}")
+
+    return {"n": n, "nan": nan_total, "duplicates": dup_total, "unknown": unknown, "pdays_neg": int(nunca.sum())}
 
 # =====================================================================
 #  2. DADOS - CARDIOTOCOGRAPHY (Pedro)
