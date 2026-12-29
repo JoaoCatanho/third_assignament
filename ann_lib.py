@@ -171,6 +171,429 @@ def clean_bank(B):
 #  2. DADOS - CARDIOTOCOGRAPHY (Pedro)
 # =====================================================================
 
+# As 21 entradas permitidas, pela ordem do enunciado: nome -> (unidade, descricao)
+CTG_INFO = {
+    "LB":       ("bpm",   "linha de base da FHR (SisPorto)"),
+    "AC":       ("1/s",   "aceleracoes por segundo"),
+    "FM":       ("1/s",   "movimentos fetais por segundo"),
+    "UC":       ("1/s",   "contracoes uterinas por segundo"),
+    "DL":       ("1/s",   "desaceleracoes ligeiras por segundo"),
+    "DS":       ("1/s",   "desaceleracoes severas por segundo"),
+    "DP":       ("1/s",   "desaceleracoes prolongadas por segundo"),
+    "ASTV":     ("%",     "tempo com variabilidade de curto prazo anormal"),
+    "MSTV":     ("bpm",   "media da variabilidade de curto prazo"),
+    "ALTV":     ("%",     "tempo com variabilidade de longo prazo anormal"),
+    "MLTV":     ("bpm",   "media da variabilidade de longo prazo"),
+    "Width":    ("bpm",   "largura do histograma da FHR (Max - Min)"),
+    "Min":      ("bpm",   "minimo do histograma"),
+    "Max":      ("bpm",   "maximo do histograma"),
+    "Nmax":     ("n.o",   "numero de picos do histograma"),
+    "Nzeros":   ("n.o",   "numero de zeros do histograma"),
+    "Mode":     ("bpm",   "moda do histograma"),
+    "Mean":     ("bpm",   "media do histograma"),
+    "Median":   ("bpm",   "mediana do histograma"),
+    "Variance": ("bpm^2", "variancia do histograma"),
+    "Tendency": ("-",     "assimetria do histograma: -1 esq., 0 simetrico, 1 dir."),
+}
+CTG_VARS = list(CTG_INFO)
+CTG_CLASSES = ["normal", "suspeito", "patologico"]    # NSP = 1, 2, 3
+CTG_EVENTOS = ["AC", "FM", "UC", "DL", "DS", "DP"]    # contagens e taxas na folha
+CTG_CORES = ["#2a78d6", "#eda100", "#d03b3b"]         # uma cor fixa por classe
+CTG_MARCAS = ["o", "^", "s"]                          # e um simbolo por classe
+# entradas >= 0 e assimetricas a direita (assimetria > 1): levam raiz quadrada
+CTG_RAIZ = ["AC", "FM", "DL", "DS", "DP", "MSTV", "ALTV", "MLTV", "Nzeros", "Variance"]
+
+
+def load_ctg(path):
+    """Le o CTG.xls (precisa do pacote xlrd) e separa entradas e alvo.
+
+    Na folha 'Data' as variaveis de CTG_EVENTOS aparecem duas vezes: primeiro
+    em contagens ('AC') e depois em taxas por segundo, a que o pandas chama
+    'AC.1'. Usamos as taxas, porque os exames tem duracoes diferentes.
+    O nome da gravacao (FileName) so existe na folha 'Raw Data'.
+
+    Devolve um dicionario com:
+      X         DataFrame (n x 21) com as entradas (sem identificadores nem CLASS)
+      y         vetor numpy (n,) com 0 = normal, 1 = suspeito, 2 = patologico
+      gravacao  vetor numpy (n,) com o FileName de cada linha (nao e entrada)
+      inicio    vetor numpy (n,) com o instante inicial do segmento (nao e entrada)
+      fim       vetor numpy (n,) com o instante final do segmento (nao e entrada)
+      n_vazias  numero de linhas sem alvo retiradas da folha 'Data'
+    """
+    # 'Data': a 1.a linha so tem numeros; os nomes das colunas estao na 2.a
+    dados = pd.read_excel(path, sheet_name="Data", header=1)
+    bruto = pd.read_excel(path, sheet_name="Raw Data", header=0)
+    n_lidas = len(dados)
+    # as linhas sem NSP sao vazias ou resumos no fim da folha
+    dados = dados[dados["NSP"].notna()].reset_index(drop=True)
+    bruto = bruto[bruto["NSP"].notna()].reset_index(drop=True)
+    if len(dados) != len(bruto) or not (dados[["b", "e", "NSP"]]
+                                        == bruto[["b", "e", "NSP"]]).all().all():
+        raise ValueError("As folhas 'Data' e 'Raw Data' nao estao alinhadas")
+
+    colunas = [c + ".1" if c in CTG_EVENTOS else c for c in CTG_VARS]
+    X = dados[colunas].astype(float)
+    X.columns = CTG_VARS
+    y = dados["NSP"].astype(int).to_numpy() - 1
+    return {"X": X, "y": y, "gravacao": bruto["FileName"].to_numpy(),
+            "inicio": dados["b"].to_numpy(), "fim": dados["e"].to_numpy(),
+            "n_vazias": n_lidas - len(dados)}
+
+
+def describe_ctg(C):
+    """Inspecao inicial do CTG. Imprime e devolve um resumo."""
+    X, y = C["X"], C["y"]
+    n = len(X)
+    nan_total = int(X.isna().sum().sum())
+    print(f"Observacoes: {n} | entradas: {X.shape[1]}")
+    print(f"Linhas sem alvo retiradas: {C['n_vazias']} | valores NaN: {nan_total}")
+
+    print("\nClasses (NSP):")
+    contagens = np.bincount(y, minlength=len(CTG_CLASSES))
+    for k, nome in enumerate(CTG_CLASSES):
+        print(f"  {k + 1} {nome:10s} {contagens[k]:5d} ({100*contagens[k]/n:.1f}%)")
+
+    print(f"\n{'variavel':9s} {'unidade':7s} {'min':>8} {'mediana':>8} {'max':>8}  descricao")
+    for c, (unidade, texto) in CTG_INFO.items():
+        v = X[c]
+        print(f"{c:9s} {unidade:7s} {v.min():8.4g} {v.median():8.4g} {v.max():8.4g}  {texto}")
+
+    # coerencia com a descricao da UCI
+    perc_ok = bool(X[["ASTV", "ALTV"]].stack().between(0, 100).all())
+    width_ok = bool((X["Width"] == X["Max"] - X["Min"]).all())
+    tend_ok = bool(X["Tendency"].isin([-1, 0, 1]).all())
+    print(f"\nASTV e ALTV em 0..100: {perc_ok} | Width = Max - Min: {width_ok}"
+          f" | Tendency em -1, 0, 1: {tend_ok}")
+
+    # duplicados: mesmas 21 entradas, com o mesmo alvo ou com alvos diferentes
+    dup_total = int(X.assign(y=y).duplicated().sum())
+    n_alvos = pd.Series(y).groupby([X[c] for c in CTG_VARS]).nunique()
+    conflitos = int((n_alvos > 1).sum())
+    print(f"Linhas duplicadas (entradas e alvo): {dup_total}"
+          f" | entradas iguais com alvos diferentes: {conflitos}")
+
+    return {"n": n, "nan": nan_total, "classes": contagens,
+            "duplicates": dup_total, "conflicts": conflitos}
+
+
+def recordings_ctg(C):
+    """Verifica se ha varias linhas da mesma gravacao (risco de fuga de informacao)."""
+    t = pd.DataFrame({"g": C["gravacao"], "ini": C["inicio"],
+                      "fim": C["fim"], "y": C["y"]}).sort_values(["g", "ini"])
+    n = len(t)
+    linhas = t.groupby("g").size()
+    varias = linhas[linhas > 1]
+    # um segmento sobrepoe-se se comecar antes do fim de um anterior da mesma gravacao
+    fim_anterior = t.groupby("g")["fim"].transform(lambda f: f.cummax().shift())
+    sobrepostos = int((t["ini"] < fim_anterior).sum())
+    mistas = int((t.groupby("g")["y"].nunique() > 1).sum())
+    print(f"Gravacoes diferentes: {len(linhas)} | linhas por gravacao:"
+          f" mediana {linhas.median():.0f}, maximo {linhas.max()}")
+    print(f"Gravacoes com varias linhas: {len(varias)}"
+          f" ({varias.sum()} linhas, {100*varias.sum()/n:.1f}%)")
+    print(f"Segmentos sobrepostos a um anterior da mesma gravacao:"
+          f" {sobrepostos} ({100*sobrepostos/n:.1f}%)")
+    print(f"Gravacoes com mais de uma classe: {mistas}")
+    return {"recordings": len(linhas), "repeated": len(varias),
+            "rows_repeated": int(varias.sum()), "overlaps": sobrepostos, "mixed": mistas}
+
+
+
+def save_fig(fig, nome):
+    """Guarda a figura em FIG_DIR/nome (cria a pasta se for preciso)."""
+    os.makedirs(FIG_DIR, exist_ok=True)
+    fig.savefig(os.path.join(FIG_DIR, nome), dpi=150)
+
+
+def plot_target_ctg(C, guardar=True):
+    """Grafico de barras do alvo do CTG, com contagens e %."""
+    contagens = np.bincount(C["y"], minlength=len(CTG_CLASSES))
+    fig, ax = plt.subplots(figsize=(5, 4))
+    barras = ax.bar(CTG_CLASSES, contagens, width=0.6, color=CTG_CORES)
+    for b, c in zip(barras, contagens):
+        ax.text(b.get_x() + b.get_width() / 2, c,
+                f"{c} ({100*c/contagens.sum():.1f}%)", ha="center", va="bottom")
+    ax.set_ylabel("Numero de observacoes")
+    ax.set_ylim(0, 1.1 * contagens.max())
+    ax.set_title("CTG: estado fetal (NSP)")
+    ax.spines[["top", "right"]].set_visible(False)
+    fig.tight_layout()
+    if guardar:
+        save_fig(fig, "ctg_alvo.png")
+    plt.show()
+
+
+def plot_hist_ctg(C, guardar=True):
+    """Histograma de cada entrada do CTG.
+
+    Quando uma so barra tem 75% ou mais dos valores, as contagens usam escala
+    logaritmica, senao as outras barras nao se viam.
+    """
+    X = C["X"]
+    fig, axs = plt.subplots(5, 5, figsize=(15, 13))
+    axs = axs.ravel()
+    for ax, c in zip(axs, CTG_VARS):
+        v = X[c].to_numpy()
+        if c in ("Nmax", "Nzeros", "Tendency"):          # inteiros: 1 barra por valor
+            bins = np.arange(v.min() - 0.5, v.max() + 1)
+        else:
+            bins = np.linspace(v.min(), v.max(), 31)
+        log = np.histogram(v, bins=bins)[0].max() >= 0.75 * len(v)
+        ax.hist(v, bins=bins, color="0.45", edgecolor="w", linewidth=0.5, log=log)
+        ax.set_title(c + (" (contagens em log)" if log else ""), fontsize=10)
+        ax.set_xlabel(CTG_INFO[c][0], fontsize=8)
+        ax.locator_params(axis="x", nbins=5)
+        ax.tick_params(labelsize=8)
+        ax.spines[["top", "right"]].set_visible(False)
+    for ax in axs[len(CTG_VARS):]:
+        ax.axis("off")
+    fig.tight_layout()
+    if guardar:
+        save_fig(fig, "ctg_hist.png")
+    plt.show()
+
+
+def plot_box_ctg(C, guardar=True):
+    """Box plots de cada entrada do CTG por classe (com o nosso draw_boxplot)."""
+    X, y = C["X"], C["y"]
+    fig, axs = plt.subplots(5, 5, figsize=(15, 14))
+    axs = axs.ravel()
+    for ax, c in zip(axs, CTG_VARS):
+        v = X[c].to_numpy()
+        draw_boxplot(ax, [v[y == k] for k in range(len(CTG_CLASSES))],
+                     CTG_CLASSES, CTG_CORES)
+        ax.set_title(f"{c} ({CTG_INFO[c][0]})", fontsize=10)
+        ax.tick_params(labelsize=8)
+        ax.spines[["top", "right"]].set_visible(False)
+    for ax in axs[len(CTG_VARS):]:
+        ax.axis("off")
+    fig.tight_layout()
+    if guardar:
+        save_fig(fig, "ctg_box.png")
+    plt.show()
+
+
+def plot_corr_ctg(C, limite=0.6, guardar=True):
+    """Matriz de correlacao de Pearson das 21 entradas do CTG.
+
+    Imprime os pares com |r| >= limite, do mais forte para o mais fraco.
+    O alvo fica de fora: as medianas por classe nao sao monotonas (LB, por
+    exemplo, e maior nos suspeitos), e r so mede relacoes lineares.
+    """
+    R = np.corrcoef(C["X"].to_numpy(), rowvar=False)
+    d = len(CTG_VARS)
+    fig, ax = plt.subplots(figsize=(11, 9.5))
+    im = ax.imshow(R, cmap="RdBu_r", vmin=-1, vmax=1)
+    ax.set_xticks(range(d), CTG_VARS, rotation=45, ha="right")
+    ax.set_yticks(range(d), CTG_VARS)
+    for i in range(d):
+        for j in range(d):
+            ax.text(j, i, f"{R[i, j]:.2f}", ha="center", va="center", fontsize=6.5,
+                    color="w" if abs(R[i, j]) > 0.6 else "k")
+    fig.colorbar(im, ax=ax, label="correlacao de Pearson", shrink=0.8)
+    ax.set_title("CTG: correlacoes entre as entradas")
+    fig.tight_layout()
+    if guardar:
+        save_fig(fig, "ctg_corr.png")
+    plt.show()
+
+    pares = [(R[i, j], CTG_VARS[i], CTG_VARS[j])
+             for i in range(d) for j in range(i + 1, d) if abs(R[i, j]) >= limite]
+    print(f"Pares com |r| >= {limite}:")
+    for r, a, b in sorted(pares, key=lambda t: -abs(t[0])):
+        print(f"  {a:8s} - {b:8s} {r:6.2f}")
+    return R
+
+
+def plot_pairs_ctg(C, variaveis=("ASTV", "ALTV", "AC", "DP", "Mean"), guardar=True):
+    """Graficos de dispersao entre pares de variaveis, coloridos por classe.
+
+    Na diagonal fica a distribuicao de cada variavel por classe (densidade).
+    As classes menores sao desenhadas por cima, para nao ficarem tapadas.
+    """
+    X, y = C["X"], C["y"]
+    d = len(variaveis)
+    fig, axs = plt.subplots(d, d, figsize=(13, 13), sharex="col")
+    for i, vy in enumerate(variaveis):
+        for j, vx in enumerate(variaveis):
+            ax = axs[i, j]
+            a, b = X[vx].to_numpy(), X[vy].to_numpy()
+            for k, nome in enumerate(CTG_CLASSES):
+                if i == j:
+                    ax.hist(a[y == k], bins=np.linspace(a.min(), a.max(), 26),
+                            density=True, histtype="step", lw=2, color=CTG_CORES[k])
+                else:
+                    ax.scatter(a[y == k], b[y == k], s=10, alpha=0.5, lw=0,
+                               color=CTG_CORES[k], marker=CTG_MARCAS[k], label=nome)
+            if i == j:
+                ax.set_yticks([])
+            ax.tick_params(labelsize=8)
+            ax.spines[["top", "right"]].set_visible(False)
+            if i == d - 1:
+                ax.set_xlabel(f"{vx} ({CTG_INFO[vx][0]})")
+            if j == 0:
+                ax.set_ylabel(f"{vy} ({CTG_INFO[vy][0]})")
+    marcas, nomes = axs[0, 1].get_legend_handles_labels()
+    leg = fig.legend(marcas, nomes, loc="upper center", ncol=3, frameon=False,
+                     markerscale=2.5)
+    for h in leg.legend_handles:
+        h.set_alpha(1)
+    fig.tight_layout(rect=(0, 0, 1, 0.97))
+    if guardar:
+        save_fig(fig, "ctg_pares.png")
+    plt.show()
+
+
+def outliers_ctg(C):
+    """Conta outliers de cada entrada (regra 1.5*IQR), no total e por classe."""
+    X, y = C["X"], C["y"]
+    print(f"{'variavel':9s} {'lim_inf':>9} {'lim_sup':>9} {'outliers':>15}"
+          + "".join(f" {'% ' + nome:>13}" for nome in CTG_CLASSES))
+    res = {}
+    algum = np.zeros(len(y), dtype=bool)
+    for c in CTG_VARS:
+        v = X[c].to_numpy()
+        q1, q3 = np.percentile(v, [25, 75])
+        lo, hi = q1 - 1.5 * (q3 - q1), q3 + 1.5 * (q3 - q1)
+        fora = (v < lo) | (v > hi)
+        algum |= fora
+        res[c] = int(fora.sum())
+        print(f"{c:9s} {lo:9.4g} {hi:9.4g} {res[c]:6d} ({100*fora.mean():5.1f}%)"
+              + "".join(f" {100*fora[y == k].mean():13.1f}" for k in range(len(CTG_CLASSES))))
+    print("\nLinhas com pelo menos um outlier: "
+          f"{algum.sum()} ({100*algum.mean():.1f}%); por classe: "
+          + ", ".join(f"{nome} {100*algum[y == k].mean():.1f}%"
+                      for k, nome in enumerate(CTG_CLASSES)))
+    return res
+
+
+def clean_ctg(C):
+    """Remove as linhas duplicadas (mesmas 21 entradas e mesmo alvo).
+
+    Fica a primeira de cada grupo. As linhas com entradas iguais mas alvos
+    diferentes sao mantidas. Devolve um dicionario novo, igual ao de load_ctg.
+    """
+    fica = ~C["X"].assign(y=C["y"]).duplicated().to_numpy()
+    print(f"Linhas: {len(fica)} -> {fica.sum()} ({(~fica).sum()} duplicadas removidas)")
+    return {"X": C["X"][fica].reset_index(drop=True), "y": C["y"][fica],
+            "gravacao": C["gravacao"][fica], "inicio": C["inicio"][fica],
+            "fim": C["fim"][fica], "n_vazias": C["n_vazias"]}
+
+
+def transform_ctg(X):
+    """Aplica a raiz quadrada as entradas de CTG_RAIZ. Devolve um DataFrame novo.
+
+    Nao usa estatisticas dos dados, por isso pode ser feita antes da divisao.
+    O log(1 + x) nao serve aqui: as taxas sao da ordem de 0.001 e, para x
+    pequeno, log(1 + x) e quase igual a x.
+    """
+    Z = X.copy()
+    Z[CTG_RAIZ] = np.sqrt(Z[CTG_RAIZ])
+    return Z
+
+
+def split_stratified(y, seed=SEED, f_tr=0.70, f_va=0.15):
+    """Divisao aleatoria estratificada em treino, validacao e teste.
+
+    y       vetor (n,) com as classes
+    f_tr    fracao de treino; f_va fracao de validacao; o resto e teste
+    Divide cada classe em separado, para manter as proporcoes nos tres
+    subconjuntos. Devolve (itr, iva, ite), indices ordenados.
+    """
+    rng = np.random.default_rng(seed)
+    partes = ([], [], [])
+    for k in np.unique(y):
+        idx = rng.permutation(np.flatnonzero(y == k))
+        n_tr = round(f_tr * len(idx))
+        n_va = round(f_va * len(idx))
+        for parte, i in zip(partes, np.split(idx, [n_tr, n_tr + n_va])):
+            parte.append(i)
+    return tuple(np.sort(np.concatenate(parte)) for parte in partes)
+
+
+def fit_scaler(X):
+    """Media e desvio-padrao de cada coluna de X (n x d). Usar SO com o treino."""
+    sigma = X.std(axis=0)
+    return {"mu": X.mean(axis=0), "sigma": np.where(sigma == 0, 1.0, sigma)}
+
+
+def apply_scaler(X, S):
+    """Normaliza X (n x d) com as estatisticas do treino guardadas em S."""
+    return (X - S["mu"]) / S["sigma"]
+
+
+def one_hot(y, K):
+    """Passa as classes y (n,), inteiros de 0 a K-1, para uma matriz (n x K) de 0 e 1."""
+    return np.eye(K)[y]
+
+
+def build_ctg(C, seed=SEED):
+    """Prepara o CTG para a rede: transforma, divide 70/15/15 e normaliza.
+
+    Recebe o dicionario de clean_ctg. Devolve um dicionario com, para cada
+    subconjunto s em {tr, va, te}:
+      X<s>  entradas normalizadas (n_s x 21), float64
+      Y<s>  alvo em one-hot (n_s x 3);  y<s>  alvo em inteiros (n_s,)
+      i<s>  indices das linhas em C
+    e ainda: X (n x 21) transformada mas NAO normalizada (a validacao cruzada
+    recalcula a normalizacao em cada fold), y (n,), scaler, d e K.
+    """
+    X = transform_ctg(C["X"]).to_numpy(dtype=float)
+    y, K = C["y"], len(CTG_CLASSES)
+    itr, iva, ite = split_stratified(y, seed)
+    scaler = fit_scaler(X[itr])                 # estatisticas so do treino
+    D = {"X": X, "y": y, "scaler": scaler, "d": X.shape[1], "K": K}
+    for s, idx in (("tr", itr), ("va", iva), ("te", ite)):
+        D["i" + s] = idx
+        D["X" + s] = apply_scaler(X[idx], scaler)
+        D["y" + s] = y[idx]
+        D["Y" + s] = one_hot(y[idx], K)
+    return D
+
+
+def describe_skew_ctg(C, D):
+    """Assimetria no treino, antes e depois da raiz quadrada, e maior |z| do treino."""
+    antes = C["X"].iloc[D["itr"]]
+    depois = transform_ctg(antes)
+    z = lambda t: ((t - t.mean()) / t.std()).abs().max()
+    T = pd.DataFrame({"assimetria antes": antes.skew(), "assimetria depois": depois.skew(),
+                      "max |z| antes": z(antes), "max |z| depois": z(depois)})
+    return T.loc[CTG_RAIZ].round(2)
+
+
+def describe_split_ctg(D):
+    """Tabela com as observacoes de cada classe em cada subconjunto.
+
+    A ultima coluna diz quanto muda o recall de teste da classe (em pontos
+    percentuais) quando se erra mais um caso.
+    """
+    nomes = {"tr": "treino", "va": "validacao", "te": "teste"}
+    T = pd.DataFrame({nome: np.bincount(D["y" + s], minlength=D["K"])
+                      for s, nome in nomes.items()}, index=CTG_CLASSES)
+    for nome in nomes.values():
+        T[nome + " %"] = (100 * T[nome] / T[nome].sum()).round(1)
+    T["1 erro no teste (p.p.)"] = (100 / T["teste"]).round(1)
+    return T
+
+
+def leakage_ctg(C, D):
+    """Mede a fuga de informacao da divisao aleatoria entre gravacoes.
+
+    Para a validacao e o teste, conta as linhas cuja gravacao tambem esta no
+    treino e as que se sobrepoem no tempo a um segmento de treino.
+    """
+    g, ini, fim = C["gravacao"], C["inicio"], C["fim"]
+    itr = D["itr"]
+    res = {}
+    for s, nome in (("va", "validacao"), ("te", "teste")):
+        i = D["i" + s][:, None]                 # (n_s, 1) contra (1, n_tr)
+        mesma = g[i] == g[itr][None, :]
+        sobre = mesma & (ini[i] < fim[itr]) & (ini[itr] < fim[i])
+        res[nome] = {"n": len(i),
+                     "gravacao no treino %": round(100 * mesma.any(axis=1).mean(), 1),
+                     "sobreposta no tempo %": round(100 * sobre.any(axis=1).mean(), 1)}
+    return pd.DataFrame(res).T
+
 # =====================================================================
 #  3. REDE: inicializacao, forward, perdas, backprop (Joao)
 # =====================================================================
