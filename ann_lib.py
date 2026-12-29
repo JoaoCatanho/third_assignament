@@ -8,6 +8,7 @@ import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
 import os
+from sklearn import metrics as skm      # usado so para comparar
 
 SEED = 42           # semente fixa pedida no enunciado
 FIG_DIR = "figures" # onde se guardam as figuras
@@ -605,6 +606,100 @@ def leakage_ctg(C, D):
 # =====================================================================
 #  5. METRICAS (Joao: binarias | Pedro: multiclasse)
 # =====================================================================
+
+def confusion_matrix(y, y_pred, K):
+    """Matriz de confusao (K x K): linhas = classe real, colunas = classe prevista.
+
+    y, y_pred  vetores (n,) com classes inteiras de 0 a K-1
+    """
+    # cada par (real, prevista) corresponde a um numero unico entre 0 e K*K-1
+    return np.bincount(K * np.asarray(y) + np.asarray(y_pred),
+                       minlength=K * K).reshape(K, K)
+
+
+def safe_div(a, b):
+    """Divisao a / b elemento a elemento, com resultado 0 onde b = 0."""
+    a, b = np.broadcast_arrays(np.asarray(a, dtype=float), np.asarray(b, dtype=float))
+    return np.divide(a, b, out=np.zeros(a.shape), where=b != 0)
+
+
+def metrics_from_cm(cm):
+    """Calcula as metricas de classificacao a partir da matriz de confusao.
+
+    Para cada classe c: TP = cm[c, c], FP = previstos c que nao sao c,
+    FN = casos de c previstos como outra classe.
+      precision = TP / (TP + FP), recall = TP / (TP + FN),
+      f1 = 2 TP / (2 TP + FP + FN)
+    Uma classe nunca prevista tem precision 0 (igual a zero_division=0 no sklearn).
+
+    Medias:
+      macro     media simples das classes (todas contam o mesmo)
+      micro     soma primeiro TP, FP e FN de todas as classes
+      weighted  media das classes pesada pelo numero de casos de cada uma
+      balanced_accuracy  media do recall das classes que existem em y
+
+    Devolve um dicionario: precision, recall e f1 sao vetores (K,); as outras
+    entradas sao numeros.
+    """
+    cm = np.asarray(cm, dtype=float)
+    tp = np.diag(cm)
+    reais, previstos = cm.sum(axis=1), cm.sum(axis=0)   # TP + FN, TP + FP
+    n = cm.sum()
+    M = {"accuracy": float(tp.sum() / n),
+         "precision": safe_div(tp, previstos),
+         "recall": safe_div(tp, reais),
+         "f1": safe_div(2 * tp, previstos + reais)}
+    M["balanced_accuracy"] = float(M["recall"][reais > 0].mean())
+    for nome in ("precision", "recall", "f1"):
+        M["macro_" + nome] = float(M[nome].mean())
+        M["weighted_" + nome] = float(np.sum(M[nome] * reais) / n)
+    # somando todas as classes, cada erro e um FP (da prevista) e um FN (da real)
+    M["micro_precision"] = float(safe_div(tp.sum(), previstos.sum()))
+    M["micro_recall"] = float(safe_div(tp.sum(), reais.sum()))
+    M["micro_f1"] = float(safe_div(2 * tp.sum(), previstos.sum() + reais.sum()))
+    return M
+
+
+def metrics_table(M, classes):
+    """Mostra as metricas de metrics_from_cm em duas tabelas: por classe e globais."""
+    por_classe = pd.DataFrame({c: M[c] for c in ("precision", "recall", "f1")}, index=classes)
+    medias = pd.DataFrame({c: [M[m + "_" + c] for m in ("macro", "micro", "weighted")]
+                           for c in ("precision", "recall", "f1")},
+                          index=["macro", "micro", "weighted"])
+    print(f"accuracy = {M['accuracy']:.4f} | balanced accuracy = {M['balanced_accuracy']:.4f}\n")
+    print(por_classe.round(4).to_string(), "\n")
+    print(medias.round(4).to_string())
+
+
+def compare_sklearn(y, y_pred, K):
+    """Compara as nossas metricas com as do scikit-learn numa execucao.
+
+    Imprime a diferenca absoluta maxima de cada metrica e devolve a maior de todas.
+    """
+    cm = confusion_matrix(y, y_pred, K)
+    M = metrics_from_cm(cm)
+    classes = list(range(K))
+    dif = {"confusion_matrix": np.abs(cm - skm.confusion_matrix(y, y_pred, labels=classes)).max(),
+           "accuracy": abs(M["accuracy"] - skm.accuracy_score(y, y_pred)),
+           "balanced_accuracy": abs(M["balanced_accuracy"]
+                                    - skm.balanced_accuracy_score(y, y_pred))}
+    for media in (None, "macro", "micro", "weighted"):
+        ref = skm.precision_recall_fscore_support(y, y_pred, labels=classes,
+                                                  average=media, zero_division=0)
+        for nome, r in zip(("precision", "recall", "f1"), ref):
+            chave = nome if media is None else media + "_" + nome
+            dif[chave] = np.max(np.abs(M[chave] - r))
+    for nome, d in dif.items():
+        print(f"  {nome:20s} {d:.1e}")
+    maximo = float(max(dif.values()))
+    print(f"Diferenca maxima: {maximo:.1e}")
+    return maximo
+
+
+def predict_majority(y_tr, n):
+    """Classificador da classe maioritaria: preve n vezes a classe mais frequente do treino."""
+    return np.full(n, np.bincount(y_tr).argmax())
+
 
 # =====================================================================
 #  6. EXPERIENCIAS: afinacao, validacao cruzada, 30 seeds (Pedro)
