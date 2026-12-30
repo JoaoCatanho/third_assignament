@@ -22,6 +22,10 @@ BANK_NUM = ["age", "balance", "day", "duration", "campaign", "pdays", "previous"
 BANK_CAT = ["job", "marital", "education", "default", "housing", "loan",
             "contact", "month", "poutcome"]
 
+BANK_LOG = ["balance", "campaign", "pdays", "previous"]  # as variaveis assimetricas
+BANK_BIN = ["default", "housing", "loan"] # yes/no
+BANK_MULTI = ["job", "marital", "education", "contact", "month", "poutcome"]  # one-hot
+
 
 def load_bank(path):
     """Le o bank.csv (separador ';') e separa entradas e alvo.
@@ -169,6 +173,43 @@ def clean_bank(B):
     X["contactado"] = (X["pdays"] != -1).astype(int)
     X["pdays"] = X["pdays"].where(X["pdays"] != -1, 0)
     return X
+
+def transform_bank(X):
+    """Log com sinal, sign(x)*log(1+|x|), nas colunas de BANK_LOG.
+
+    Nao usa estatisticas dos dados, por isso pode ser feita antes da divisao.
+    """
+    Z = X.copy()
+    Z[BANK_LOG] = np.sign(Z[BANK_LOG]) * np.log1p(np.abs(Z[BANK_LOG]))
+    return Z
+
+def plot_transform_bank(Xc, Xt, guardar=True):
+    """Histogramas antes/depois da transformacao log com sinal."""
+    fig, axs = plt.subplots(2, len(BANK_LOG), figsize=(14, 6))
+    for j, c in enumerate(BANK_LOG):
+        for i, (T, nome) in enumerate([(Xc, "antes"), (Xt, "depois")]):
+            ax = axs[i, j]
+            ax.hist(T[c], bins=40, color="0.5" if i == 0 else "C3")
+            ax.set_title(f"{c} ({nome}) | assimetria {T[c].skew():.2f}",
+                         fontsize=10)
+    axs[0, 0].set_ylabel("original")
+    axs[1, 0].set_ylabel("sign(x)·log(1+|x|)")
+    fig.tight_layout()
+    if guardar:
+        os.makedirs(FIG_DIR, exist_ok=True)
+        fig.savefig(os.path.join(FIG_DIR, "bank_transformacao.png"), dpi=150)
+    plt.show()
+
+def encode_bank(X):
+    """ yes/no -> 0/1 e one-hot das restantes categoricas.
+
+    O 'unknown' fica como categoria propria. Devolve um DataFrame so com numeros.
+    """
+    Z = X.copy()
+    for c in BANK_BIN:
+        Z[c] = (Z[c] == "yes").astype(int)
+    Z = pd.get_dummies(Z, columns=BANK_MULTI, dtype=int)
+    return Z
 # =====================================================================
 #  2. DADOS - CARDIOTOCOGRAPHY (Pedro)
 # =====================================================================
@@ -599,6 +640,120 @@ def leakage_ctg(C, D):
 # =====================================================================
 #  3. REDE: inicializacao, forward, perdas, backprop (Joao)
 # =====================================================================
+
+def init_params(sizes, seed):
+    """Inicializacao de Glorot (uniforme). Biases a zero.
+
+    sizes  lista [d, h1, ..., K]: entradas, camadas escondidas, saidas
+    seed   semente do gerador (mesma seed = mesmos pesos iniciais)
+    Devolve theta (vetor 1D com todos os W e b, camada a camada) e net
+    (dicionario com sizes, tipo de saida e numero de parametros).
+    """
+    rng = np.random.default_rng(seed)
+    partes = []
+    for a, b in zip(sizes[:-1], sizes[1:]):
+        lim = np.sqrt(6.0 / (a + b))
+        partes.append(rng.uniform(-lim, lim, size=(a, b)).ravel())
+        partes.append(np.zeros(b))
+    theta = np.concatenate(partes)
+    net = {"sizes": list(sizes),
+           "out": "sigmoid" if sizes[-1] == 1 else "softmax",
+           "n_params": theta.size}
+    return theta, net
+
+def unpack_params(theta, net):
+    """Desfaz o theta: devolve a lista [(W1, b1), (W2, b2), ...]."""
+    camadas, i = [], 0
+    for a, b in zip(net["sizes"][:-1], net["sizes"][1:]):
+        W = theta[i:i + a * b].reshape(a, b)
+        i += a * b
+        bb = theta[i:i + b]
+        i += b
+        camadas.append((W, bb))
+    return camadas
+
+def forward(theta, net, X):
+    """Propagacao para a frente. tanh nas escondidas, saida linear (logits).
+
+    X  matriz (n x d), uma linha por exemplo
+    Devolve Z (n x K), a saida ANTES do sigmoid/softmax, e a lista A com as
+    ativacoes de cada camada [X, A1, A2, ...] (o backprop precisa delas).
+    """
+    camadas = unpack_params(theta, net)
+    A = [X]
+    for W, b in camadas[:-1]:
+        A.append(np.tanh(A[-1] @ W + b))
+    W, b = camadas[-1]
+    Z = A[-1] @ W + b
+    return Z, A
+
+def predict_proba(theta, net, X):
+    """Probabilidades previstas: sigmoid (n x 1) ou softmax (n x K)."""
+    Z, _ = forward(theta, net, X)
+    if net["out"] == "sigmoid":
+        return 1.0 / (1.0 + np.exp(-Z))
+    Z = Z - Z.max(axis=1, keepdims=True)
+    E = np.exp(Z)
+    return E / E.sum(axis=1, keepdims=True)
+
+def loss_from_logits(Z, Y, net, s=None):
+    """Perda media e o seu gradiente em relacao a Z, calculados a partir dos logits.
+
+    Binario: entropia cruzada binaria (BCE). Multiclasse: entropia cruzada (CE).
+    Y   (n x 1) com 0/1, ou (n x K) em one-hot
+    s   pesos por exemplo (n,), opcional (passo 8); por defeito todos 1
+    Devolve L (numero) e dZ (n x K), que o backprop usa.
+    """
+    n = Z.shape[0]
+    s = np.ones(n) if s is None else s
+    if net["out"] == "sigmoid":
+        z, y = Z[:, 0], Y[:, 0]
+        l = np.maximum(z, 0) - z * y + np.log1p(np.exp(-np.abs(z)))
+        P = 1.0 / (1.0 + np.exp(-Z))
+    else:
+        m = Z.max(axis=1, keepdims=True)
+        lse = m[:, 0] + np.log(np.exp(Z - m).sum(axis=1))
+        l = lse - (Z * Y).sum(axis=1)
+        P = np.exp(Z - lse[:, None])
+    L = np.sum(s * l) / n
+    dZ = (P - Y) * s[:, None] / n
+    return L, dZ
+
+def loss_grad(theta, net, X, Y, s=None):
+    """Perda media e gradiente em relacao a theta (backpropagation).
+
+    Devolve L (numero) e g (vetor do mesmo tamanho que theta).
+    E a funcao que os algoritmos de treino (GD, Adam, BFGS) chamam.
+    """
+    camadas = unpack_params(theta, net)
+    Z, A = forward(theta, net, X)
+    L, dZ = loss_from_logits(Z, Y, net, s)
+    grads = []
+    for k in range(len(camadas) - 1, -1, -1):
+        W, b = camadas[k]
+        grads.append((A[k].T @ dZ, dZ.sum(axis=0)))
+        if k > 0:
+            dZ = (dZ @ W.T) * (1.0 - A[k] ** 2)
+    g = np.concatenate([np.concatenate([dW.ravel(), db])
+                        for dW, db in reversed(grads)])
+    return L, g
+
+def grad_check(net, X, Y, seed=1, eps=1e-6, s=None):
+    """Verifica o gradiente do backprop com diferencas finitas centradas.
+
+    Devolve o erro relativo ||g - g_num|| / (||g|| + ||g_num||).
+    Valores ~1e-7 ou menores indicam que o backprop esta correto.
+    """
+    theta, _ = init_params(net["sizes"], seed)
+    _, g = loss_grad(theta, net, X, Y, s)
+    g_num = np.zeros_like(theta)
+    for i in range(theta.size):
+        e = np.zeros_like(theta)
+        e[i] = eps
+        L_mais, _ = loss_grad(theta + e, net, X, Y, s)
+        L_menos, _ = loss_grad(theta - e, net, X, Y, s)
+        g_num[i] = (L_mais - L_menos) / (2 * eps)
+    return np.linalg.norm(g - g_num) / (np.linalg.norm(g) + np.linalg.norm(g_num))
 
 # =====================================================================
 #  4. ALGORITMOS DE TREINO: GD, Adam, BFGS (Pedro)
