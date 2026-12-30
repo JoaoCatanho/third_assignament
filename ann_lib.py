@@ -20,6 +20,10 @@ BANK_NUM = ["age", "balance", "day", "duration", "campaign", "pdays", "previous"
 BANK_CAT = ["job", "marital", "education", "default", "housing", "loan",
             "contact", "month", "poutcome"]
 
+BANK_LOG = ["balance", "campaign", "pdays", "previous"]  # as variaveis assimetricas
+BANK_BIN = ["default", "housing", "loan"] # yes/no
+BANK_MULTI = ["job", "marital", "education", "contact", "month", "poutcome"]  # one-hot
+
 
 def load_bank(path):
     """Le o bank.csv (separador ';') e separa entradas e alvo.
@@ -167,6 +171,43 @@ def clean_bank(B):
     X["contactado"] = (X["pdays"] != -1).astype(int)
     X["pdays"] = X["pdays"].where(X["pdays"] != -1, 0)
     return X
+
+def transform_bank(X):
+    """Log com sinal, sign(x)*log(1+|x|), nas colunas de BANK_LOG.
+
+    Nao usa estatisticas dos dados, por isso pode ser feita antes da divisao.
+    """
+    Z = X.copy()
+    Z[BANK_LOG] = np.sign(Z[BANK_LOG]) * np.log1p(np.abs(Z[BANK_LOG]))
+    return Z
+
+def plot_transform_bank(Xc, Xt, guardar=True):
+    """Histogramas antes/depois da transformacao log com sinal."""
+    fig, axs = plt.subplots(2, len(BANK_LOG), figsize=(14, 6))
+    for j, c in enumerate(BANK_LOG):
+        for i, (T, nome) in enumerate([(Xc, "antes"), (Xt, "depois")]):
+            ax = axs[i, j]
+            ax.hist(T[c], bins=40, color="0.5" if i == 0 else "C3")
+            ax.set_title(f"{c} ({nome}) | assimetria {T[c].skew():.2f}",
+                         fontsize=10)
+    axs[0, 0].set_ylabel("original")
+    axs[1, 0].set_ylabel("sign(x)·log(1+|x|)")
+    fig.tight_layout()
+    if guardar:
+        os.makedirs(FIG_DIR, exist_ok=True)
+        fig.savefig(os.path.join(FIG_DIR, "bank_transformacao.png"), dpi=150)
+    plt.show()
+
+def encode_bank(X):
+    """ yes/no -> 0/1 e one-hot das restantes categoricas.
+
+    O 'unknown' fica como categoria propria. Devolve um DataFrame so com numeros.
+    """
+    Z = X.copy()
+    for c in BANK_BIN:
+        Z[c] = (Z[c] == "yes").astype(int)
+    Z = pd.get_dummies(Z, columns=BANK_MULTI, dtype=int)
+    return Z
 # =====================================================================
 #  2. DADOS - CARDIOTOCOGRAPHY (Pedro)
 # =====================================================================
