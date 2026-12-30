@@ -1412,14 +1412,16 @@ def reference_models(D, classes):
     """Modelos de referencia no teste: classe maioritaria e regressao logistica.
 
     A regressao logistica (binaria ou multinomial) e a do scikit-learn, sem
-    regularizacao na pratica (C muito grande), como as redes, e com as mesmas
+    regularizacao na pratica (penalizacao 1e-10), como as redes, e com as mesmas
     entradas. Aparece com e sem pesos de classe (os mesmos de class_weights).
     Devolve (tabela, REF), com REF[nome] = metricas de metrics_from_cm.
     """
+    # no scikit-learn 1.10, C passou a chamar-se alpha = 1 / C
+    reg = {"alpha": 1e-10} if "alpha" in LogisticRegression().get_params() else {"C": 1e10}
     prev = {"classe maioritaria": predict_majority(D["ytr"], len(D["yte"]))}
     for nome, pesos in (("regressao logistica", None),
                         ("regressao logistica c/ pesos", "balanced")):
-        modelo = LogisticRegression(C=1e10, class_weight=pesos, max_iter=10000)
+        modelo = LogisticRegression(class_weight=pesos, max_iter=10000, **reg)
         prev[nome] = modelo.fit(D["Xtr"], D["ytr"]).predict(D["Xte"])
     REF = {nome: metrics_from_cm(confusion_matrix(D["yte"], p, len(classes)))
            for nome, p in prev.items()}
