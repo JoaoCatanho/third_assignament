@@ -262,6 +262,74 @@ def forward(theta, net, X):
     Z = A[-1] @ W + b
     return Z, A
 
+def predict_proba(theta, net, X):
+    """Probabilidades previstas: sigmoid (n x 1) ou softmax (n x K)."""
+    Z, _ = forward(theta, net, X)
+    if net["out"] == "sigmoid":
+        return 1.0 / (1.0 + np.exp(-Z))
+    Z = Z - Z.max(axis=1, keepdims=True)
+    E = np.exp(Z)
+    return E / E.sum(axis=1, keepdims=True)
+
+def loss_from_logits(Z, Y, net, s=None):
+    """Perda media e o seu gradiente em relacao a Z, calculados a partir dos logits.
+
+    Binario: entropia cruzada binaria (BCE). Multiclasse: entropia cruzada (CE).
+    Y   (n x 1) com 0/1, ou (n x K) em one-hot
+    s   pesos por exemplo (n,), opcional (passo 8); por defeito todos 1
+    Devolve L (numero) e dZ (n x K), que o backprop usa.
+    """
+    n = Z.shape[0]
+    s = np.ones(n) if s is None else s
+    if net["out"] == "sigmoid":
+        z, y = Z[:, 0], Y[:, 0]
+        l = np.maximum(z, 0) - z * y + np.log1p(np.exp(-np.abs(z)))
+        P = 1.0 / (1.0 + np.exp(-Z))
+    else:
+        m = Z.max(axis=1, keepdims=True)
+        lse = m[:, 0] + np.log(np.exp(Z - m).sum(axis=1))
+        l = lse - (Z * Y).sum(axis=1)
+        P = np.exp(Z - lse[:, None])
+    L = np.sum(s * l) / n
+    dZ = (P - Y) * s[:, None] / n
+    return L, dZ
+
+def loss_grad(theta, net, X, Y, s=None):
+    """Perda media e gradiente em relacao a theta (backpropagation).
+
+    Devolve L (numero) e g (vetor do mesmo tamanho que theta).
+    E a funcao que os algoritmos de treino (GD, Adam, BFGS) chamam.
+    """
+    camadas = unpack_params(theta, net)
+    Z, A = forward(theta, net, X)
+    L, dZ = loss_from_logits(Z, Y, net, s)
+    grads = []
+    for k in range(len(camadas) - 1, -1, -1):
+        W, b = camadas[k]
+        grads.append((A[k].T @ dZ, dZ.sum(axis=0)))
+        if k > 0:
+            dZ = (dZ @ W.T) * (1.0 - A[k] ** 2)
+    g = np.concatenate([np.concatenate([dW.ravel(), db])
+                        for dW, db in reversed(grads)])
+    return L, g
+
+def grad_check(net, X, Y, seed=1, eps=1e-6, s=None):
+    """Verifica o gradiente do backprop com diferencas finitas centradas.
+
+    Devolve o erro relativo ||g - g_num|| / (||g|| + ||g_num||).
+    Valores ~1e-7 ou menores indicam que o backprop esta correto.
+    """
+    theta, _ = init_params(net["sizes"], seed)
+    _, g = loss_grad(theta, net, X, Y, s)
+    g_num = np.zeros_like(theta)
+    for i in range(theta.size):
+        e = np.zeros_like(theta)
+        e[i] = eps
+        L_mais, _ = loss_grad(theta + e, net, X, Y, s)
+        L_menos, _ = loss_grad(theta - e, net, X, Y, s)
+        g_num[i] = (L_mais - L_menos) / (2 * eps)
+    return np.linalg.norm(g - g_num) / (np.linalg.norm(g) + np.linalg.norm(g_num))
+
 # =====================================================================
 #  4. ALGORITMOS DE TREINO: GD, Adam, BFGS (Pedro)
 # =====================================================================
