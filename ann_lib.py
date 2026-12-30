@@ -1157,11 +1157,35 @@ def roc_curve(y, score):
     tpr = np.r_[0.0, tp / tp[-1]]
     return fpr, tpr, np.r_[np.inf, s[fim]]
 
-
 def roc_auc(y, score):
     """Area debaixo da curva ROC, pela regra dos trapezios."""
     fpr, tpr, _ = roc_curve(y, score)
     return float(np.sum(np.diff(fpr) * (tpr[1:] + tpr[:-1]) / 2))
+
+def pr_curve(y, score):
+    """Curva precision-recall feita a mao. Devolve (precision, recall, limiares)."""
+    ordem = np.argsort(-score, kind="mergesort")
+    y, s = np.asarray(y)[ordem], np.asarray(score)[ordem]
+    fim = np.r_[np.flatnonzero(np.diff(s)), len(s) - 1]
+    tp = np.cumsum(y)[fim]
+    fp = (fim + 1) - tp
+    return tp / (tp + fp), tp / tp[-1], s[fim]
+
+def average_precision(y, score):
+    """AP = soma de (R_k - R_{k-1}) * P_k, a mesma definicao do scikit-learn."""
+    precision, recall, _ = pr_curve(y, score)
+    return float(np.sum(np.diff(np.r_[0.0, recall]) * precision))
+
+def best_threshold(y, score):
+    """Limiar que maximiza o F1 da classe positiva. Usar SO com a validacao.
+
+    Percorre os limiares da curva PR e calcula F1 = 2PR / (P + R) em cada um.
+    Devolve (limiar, F1 nesse limiar). Preve-se "sim" quando score >= limiar.
+    """
+    precision, recall, limiares = pr_curve(y, score)
+    f1 = safe_div(2 * precision * recall, precision + recall)
+    i = int(np.argmax(f1))
+    return float(limiares[i]), float(f1[i])
 
 # =====================================================================
 #  6. EXPERIENCIAS: afinacao, validacao cruzada, 30 seeds (Pedro)
