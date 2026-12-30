@@ -210,6 +210,28 @@ def encode_bank(X):
         Z[c] = (Z[c] == "yes").astype(int)
     Z = pd.get_dummies(Z, columns=BANK_MULTI, dtype=int)
     return Z
+
+def build_bank(B, seed=SEED):
+    """Prepara o Bank para a rede: passo 3 completo, divisao 70/15/15 e normalizacao.
+
+    Recebe o dicionario de load_bank. Devolve um dicionario igual ao de
+    build_ctg, para s em {tr, va, te}:
+      X<s>  entradas normalizadas (n_s x 48);  Y<s> alvo (n_s x 1) com 0/1
+      y<s>  alvo (n_s,);  i<s> indices das linhas em B
+    e ainda: X (n x 48) NAO normalizada, y, names, scaler, d e K = 1.
+    """
+    Xe = encode_bank(transform_bank(clean_bank(B)))
+    X, y = Xe.to_numpy(dtype=float), B["y"]
+    itr, iva, ite = split_stratified(y, seed)
+    scaler = fit_scaler(X[itr])                 # estatisticas so do treino
+    D = {"X": X, "y": y, "names": list(Xe.columns), "scaler": scaler,
+         "d": X.shape[1], "K": 1}
+    for s, idx in (("tr", itr), ("va", iva), ("te", ite)):
+        D["i" + s] = idx
+        D["X" + s] = apply_scaler(X[idx], scaler)
+        D["y" + s] = y[idx]
+        D["Y" + s] = y[idx][:, None].astype(float)
+    return D
 # =====================================================================
 #  2. DADOS - CARDIOTOCOGRAPHY (Pedro)
 # =====================================================================
@@ -1120,6 +1142,26 @@ def predict_majority(y_tr, n):
     """Classificador da classe maioritaria: preve n vezes a classe mais frequente do treino."""
     return np.full(n, np.bincount(y_tr).argmax())
 
+def roc_curve(y, score):
+    """Curva ROC feita a mao. Devolve (fpr, tpr, limiares).
+
+    Ordena os exemplos do score mais alto para o mais baixo e, em cada
+    limiar distinto, conta os verdadeiros e os falsos positivos acumulados.
+    """
+    ordem = np.argsort(-score, kind="mergesort")
+    y, s = np.asarray(y)[ordem], np.asarray(score)[ordem]
+    fim = np.r_[np.flatnonzero(np.diff(s)), len(s) - 1]   # ultimo de cada score igual
+    tp = np.cumsum(y)[fim]
+    fp = (fim + 1) - tp
+    fpr = np.r_[0.0, fp / fp[-1]]
+    tpr = np.r_[0.0, tp / tp[-1]]
+    return fpr, tpr, np.r_[np.inf, s[fim]]
+
+
+def roc_auc(y, score):
+    """Area debaixo da curva ROC, pela regra dos trapezios."""
+    fpr, tpr, _ = roc_curve(y, score)
+    return float(np.sum(np.diff(fpr) * (tpr[1:] + tpr[:-1]) / 2))
 
 # =====================================================================
 #  6. EXPERIENCIAS: afinacao, validacao cruzada, 30 seeds (Pedro)
