@@ -216,6 +216,52 @@ def encode_bank(X):
 #  3. REDE: inicializacao, forward, perdas, backprop (Joao)
 # =====================================================================
 
+def init_params(sizes, seed):
+    """Inicializacao de Glorot (uniforme). Biases a zero.
+
+    sizes  lista [d, h1, ..., K]: entradas, camadas escondidas, saidas
+    seed   semente do gerador (mesma seed = mesmos pesos iniciais)
+    Devolve theta (vetor 1D com todos os W e b, camada a camada) e net
+    (dicionario com sizes, tipo de saida e numero de parametros).
+    """
+    rng = np.random.default_rng(seed)
+    partes = []
+    for a, b in zip(sizes[:-1], sizes[1:]):
+        lim = np.sqrt(6.0 / (a + b))
+        partes.append(rng.uniform(-lim, lim, size=(a, b)).ravel())
+        partes.append(np.zeros(b))
+    theta = np.concatenate(partes)
+    net = {"sizes": list(sizes),
+           "out": "sigmoid" if sizes[-1] == 1 else "softmax",
+           "n_params": theta.size}
+    return theta, net
+
+def unpack_params(theta, net):
+    """Desfaz o theta: devolve a lista [(W1, b1), (W2, b2), ...]."""
+    camadas, i = [], 0
+    for a, b in zip(net["sizes"][:-1], net["sizes"][1:]):
+        W = theta[i:i + a * b].reshape(a, b)
+        i += a * b
+        bb = theta[i:i + b]
+        i += b
+        camadas.append((W, bb))
+    return camadas
+
+def forward(theta, net, X):
+    """Propagacao para a frente. tanh nas escondidas, saida linear (logits).
+
+    X  matriz (n x d), uma linha por exemplo
+    Devolve Z (n x K), a saida ANTES do sigmoid/softmax, e a lista A com as
+    ativacoes de cada camada [X, A1, A2, ...] (o backprop precisa delas).
+    """
+    camadas = unpack_params(theta, net)
+    A = [X]
+    for W, b in camadas[:-1]:
+        A.append(np.tanh(A[-1] @ W + b))
+    W, b = camadas[-1]
+    Z = A[-1] @ W + b
+    return Z, A
+
 # =====================================================================
 #  4. ALGORITMOS DE TREINO: GD, Adam, BFGS (Pedro)
 # =====================================================================
