@@ -9,6 +9,7 @@ import pandas as pd
 import matplotlib.pyplot as plt
 import os
 from sklearn import metrics as skm      # usado so para comparar
+from sklearn.linear_model import LogisticRegression  # so modelo de referencia
 
 SEED = 42           # semente fixa pedida no enunciado
 FIG_DIR = "figures" # onde se guardam as figuras
@@ -602,6 +603,270 @@ def leakage_ctg(C, D):
 # =====================================================================
 #  4. ALGORITMOS DE TREINO: GD, Adam, BFGS (Pedro)
 # =====================================================================
+# Regras comuns aos 3 algoritmos:
+#   - recebem os mesmos pesos iniciais theta0 (comparacao emparelhada);
+#   - tem o mesmo orcamento opts["epochs"], em equivalentes de epoca:
+#     1 passagem pelo treino em mini-lotes = 1 gradiente com o treino completo;
+#   - devolvem os parametros com a MENOR perda de validacao vista no treino.
+#
+# Usam estas funcoes da rede (seccao 3):
+#   init_params(sizes, seed)      -> (theta0, net)
+#   forward(theta, net, X)        -> (logits Z, ativacoes)
+#   loss_from_logits(Z, Y, net, s) -> (perda, gradiente em relacao a Z)
+#   loss_grad(theta, net, X, Y, s) -> (perda, gradiente em relacao a theta)
+# net diz os tamanhos das camadas e a saida (sigmoid ou softmax), e s (n,) sao
+# pesos por observacao, ou None para pesos iguais.
+#
+# opts (dicionario):
+#   epochs  orcamento em equivalentes de epoca
+#   lr      taxa de aprendizagem (so GD e Adam)
+#   seed    ordem dos mini-lotes (so GD e Adam)
+#   w_tr, w_va  pesos por observacao no treino e na validacao (opcional)
+#
+# hist (dicionario devolvido pelos 3):
+#   train_loss, val_loss, val_f1, time_s  vetores (epochs + 1,); a posicao e
+#       e o estado apos e equivalentes de epoca, e a posicao 0 os pesos iniciais
+#   best_val_loss, best_epoch   menor perda de validacao e quando aconteceu
+#   n_grad_evals   gradientes completos gastos;  stop_epoch  ultima posicao real
+#   elapsed_s      segundos de treino, sem o tempo gasto a medir as curvas
+#   diverged       a perda deixou de ser finita ou passou DIVERGE vezes a inicial
+#   stop_reason    "orcamento", "gradiente", "pesquisa linear" ou "divergiu"
+
+BATCH_SIZE = 32                                  # igual no GD e no Adam
+BETA1, BETA2, EPSILON = 0.9, 0.999, 1e-8         # Adam (valores do enunciado)
+GRAD_TOL = 1e-6                                  # BFGS: para se max|gradiente| < tol
+ARMIJO_C1 = 1e-4                                 # BFGS: condicao de Armijo
+BACKTRACK = 0.5                                  # BFGS: o passo e reduzido para metade
+MAX_LINE_SEARCH = 20                             # BFGS: tentativas por pesquisa linear
+DIVERGE = 10.0                                   # perda > 10 x a inicial = divergiu
+
+
+def predict_class(Z):
+    """Passa os logits Z (n x K) a classes (n,): sinal se K = 1, maximo se K > 1."""
+    return (Z[:, 0] > 0).astype(int) if Z.shape[1] == 1 else Z.argmax(axis=1)
+
+
+def new_history(epochs):
+    """Cria o historico vazio de um treino (ver a descricao de hist acima)."""
+    hist = {c: np.full(epochs + 1, np.nan)
+            for c in ("train_loss", "val_loss", "val_f1", "time_s")}
+    hist.update(best_val_loss=np.inf, best_epoch=0, n_grad_evals=0, stop_epoch=0,
+                elapsed_s=0.0, diverged=False, stop_reason="orcamento")
+    return hist
+
+
+def record_state(hist, pos, theta, theta_best, train_loss, elapsed, net, Xva, Yva, opts):
+    """Regista o estado atual nas posicoes pos (slice) do historico.
+
+    Avalia a validacao, deteta divergencia e atualiza o melhor modelo.
+    Devolve theta_best: uma copia de theta se a perda de validacao melhorou.
+    """
+    Z, _ = forward(theta, net, Xva)
+    val_loss, _ = loss_from_logits(Z, Yva, net, opts.get("w_va"))
+    y_va = Yva[:, 0].astype(int) if Yva.shape[1] == 1 else Yva.argmax(axis=1)
+    cm = confusion_matrix(y_va, predict_class(Z), max(2, Yva.shape[1]))
+    hist["train_loss"][pos] = train_loss
+    hist["val_loss"][pos] = val_loss
+    hist["val_f1"][pos] = metrics_from_cm(cm)["macro_f1"]
+    hist["time_s"][pos] = elapsed
+    hist["elapsed_s"] = elapsed
+    hist["stop_epoch"] = pos.stop - 1
+    limite = DIVERGE * hist["train_loss"][0]
+    # escrito com "not" para tambem apanhar NaN
+    if not (np.isfinite(val_loss) and train_loss <= limite):
+        hist["diverged"] = True
+        hist["stop_reason"] = "divergiu"
+        return theta_best
+    if val_loss < hist["best_val_loss"]:
+        hist["best_val_loss"] = float(val_loss)
+        hist["best_epoch"] = pos.stop - 1
+        return theta.copy()
+    return theta_best
+
+
+def close_history(hist):
+    """Preenche o resto do historico quando o treino parou antes do orcamento.
+
+    Se parou por convergencia, repete o ultimo valor (o modelo ja nao muda).
+    Se divergiu, as perdas ficam a infinito.
+    """
+    e = hist["stop_epoch"]
+    for c in ("train_loss", "val_loss", "val_f1", "time_s"):
+        hist[c][e + 1:] = hist[c][e]
+    if hist["diverged"]:
+        hist["train_loss"][e:] = np.inf
+        hist["val_loss"][e:] = np.inf
+    return hist
+
+
+def minibatches(n, rng):
+    """Baralha os indices 0..n-1 e divide-os em mini-lotes de BATCH_SIZE."""
+    ordem = rng.permutation(n)
+    return [ordem[i:i + BATCH_SIZE] for i in range(0, n, BATCH_SIZE)]
+
+
+def train_minibatch(theta0, net, Xtr, Ytr, Xva, Yva, opts, step):
+    """Ciclo de treino em mini-lotes, comum ao GD e ao Adam.
+
+    step(theta, grad) devolve os parametros novos; e a unica diferenca entre
+    os dois algoritmos. Devolve (theta_best, hist).
+    """
+    w = opts.get("w_tr")
+    # [seed, 1]: sequencia diferente da usada para inicializar os pesos com seed
+    rng = np.random.default_rng([opts["seed"], 1])
+    hist = new_history(opts["epochs"])
+    theta = theta0.copy()
+
+    def full_loss(t):
+        Z, _ = forward(t, net, Xtr)
+        return loss_from_logits(Z, Ytr, net, w)[0]
+
+    theta_best = record_state(hist, slice(0, 1), theta, theta, full_loss(theta),
+                              0.0, net, Xva, Yva, opts)
+    elapsed = 0.0
+    for epoch in range(1, opts["epochs"] + 1):
+        start = time.perf_counter()
+        for b in minibatches(len(Xtr), rng):
+            _, grad = loss_grad(theta, net, Xtr[b], Ytr[b],
+                                None if w is None else w[b])
+            theta = step(theta, grad)
+        elapsed += time.perf_counter() - start
+        hist["n_grad_evals"] = epoch
+        theta_best = record_state(hist, slice(epoch, epoch + 1), theta, theta_best,
+                                  full_loss(theta), elapsed, net, Xva, Yva, opts)
+        if hist["diverged"]:
+            break
+    return theta_best, close_history(hist)
+
+
+def train_gd(theta0, net, Xtr, Ytr, Xva, Yva, opts):
+    """Gradiente descendente em mini-lote: theta <- theta - lr * grad(mini-lote).
+
+    Devolve (theta_best, hist).
+    """
+    return train_minibatch(theta0, net, Xtr, Ytr, Xva, Yva, opts,
+                           lambda theta, grad: theta - opts["lr"] * grad)
+
+
+def train_adam(theta0, net, Xtr, Ytr, Xva, Yva, opts):
+    """Adam: medias moveis do gradiente (m) e do seu quadrado (v), corrigidas do vies.
+
+    Devolve (theta_best, hist).
+    """
+    m, v, t = np.zeros_like(theta0), np.zeros_like(theta0), 0
+
+    def step(theta, grad):
+        nonlocal m, v, t
+        t += 1
+        m = BETA1 * m + (1 - BETA1) * grad
+        v = BETA2 * v + (1 - BETA2) * grad ** 2
+        m_hat = m / (1 - BETA1 ** t)             # m e v comecam em zero:
+        v_hat = v / (1 - BETA2 ** t)             # sem isto seriam pequenos de mais
+        return theta - opts["lr"] * m_hat / (np.sqrt(v_hat) + EPSILON)
+
+    return train_minibatch(theta0, net, Xtr, Ytr, Xva, Yva, opts, step)
+
+
+def line_search(theta, loss, slope, direction, max_evals, net, Xtr, Ytr, opts):
+    """Pesquisa linear por backtracking com a condicao de Armijo.
+
+    Comeca com passo 1 e divide-o ao meio ate a perda descer o suficiente:
+      loss(theta + a * direction) <= loss + ARMIJO_C1 * a * slope
+    max_evals limita as tentativas (o que resta do orcamento).
+    Devolve (aceite, theta_novo, loss_nova, grad_novo, n_avaliacoes).
+    """
+    passo = 1.0
+    n = min(MAX_LINE_SEARCH, max_evals)
+    for k in range(1, n + 1):
+        novo = theta + passo * direction
+        loss_novo, grad_novo = loss_grad(novo, net, Xtr, Ytr, opts.get("w_tr"))
+        if np.isfinite(loss_novo) and loss_novo <= loss + ARMIJO_C1 * passo * slope:
+            return True, novo, loss_novo, grad_novo, k
+        passo *= BACKTRACK
+    return False, theta, loss, None, n
+
+
+def update_inverse_hessian(H, s, yk):
+    """Atualizacao BFGS da aproximacao H da INVERSA da Hessiana (altera H).
+
+    s = variacao dos parametros, yk = variacao do gradiente, r = 1 / (s'yk):
+      H <- (I - r s yk') H (I - r yk s') + r s s'
+    Desenvolvendo, H <- H + s u' + u s', com
+      u = (r^2 yk'H yk + r) / 2 * s - r H yk
+    que evita produtos entre matrizes (custo n_params^2 em vez de n_params^3).
+    """
+    r = 1.0 / (s @ yk)
+    Hy = H @ yk
+    u = 0.5 * (r ** 2 * (yk @ Hy) + r) * s - r * Hy
+    H += np.outer(s, u)
+    H += np.outer(u, s)
+    return H
+
+
+def train_bfgs(theta0, net, Xtr, Ytr, Xva, Yva, opts):
+    """BFGS (quasi-Newton) com o conjunto de treino completo.
+
+    Em cada iteracao: direcao = -H grad, pesquisa linear e atualizacao de H.
+      - H comeca na identidade e, antes da primeira atualizacao, e escalada por
+        (s'y) / (y'y);
+      - H so e atualizada se s'y > 0, para continuar definida positiva;
+      - se a pesquisa linear falhar, tenta outra vez a partir de H = I (descida
+        mais ingreme); se tambem ai falhar, para.
+    Cada avaliacao do gradiente, incluindo as da pesquisa linear, gasta 1
+    equivalente de epoca. Nao usa opts["lr"] nem opts["seed"].
+    Devolve (theta_best, hist).
+    """
+    epochs, p = opts["epochs"], len(theta0)
+    hist = new_history(epochs)
+    theta = theta0.copy()
+    start = time.perf_counter()
+    loss, grad = loss_grad(theta, net, Xtr, Ytr, opts.get("w_tr"))
+    H, H_nova = np.eye(p), True                  # H_nova: ainda e a identidade
+    elapsed = time.perf_counter() - start
+    n_evals = 1
+    # a 1.a avaliacao gasta 1 equivalente, mas o modelo ainda e o inicial
+    theta_best = record_state(hist, slice(0, 2), theta, theta, loss, elapsed,
+                              net, Xva, Yva, opts)
+    hist["time_s"][0] = 0.0
+    hist["best_epoch"] = 0
+    while n_evals < epochs and not hist["diverged"]:
+        if np.abs(grad).max() < GRAD_TOL:
+            hist["stop_reason"] = "gradiente"
+            break
+        start = time.perf_counter()
+        direction = -(H @ grad)
+        slope = grad @ direction                 # derivada na direcao: tem de ser < 0
+        if slope >= 0:
+            H, H_nova = np.eye(p), True
+            direction, slope = -grad, -(grad @ grad)
+        aceite, novo, loss_novo, grad_novo, k = line_search(
+            theta, loss, slope, direction, epochs - n_evals, net, Xtr, Ytr, opts)
+        antes = n_evals
+        n_evals += k
+        parar = False
+        if aceite:
+            s, yk = novo - theta, grad_novo - grad
+            if s @ yk > 1e-10 * np.linalg.norm(s) * np.linalg.norm(yk):
+                if H_nova:
+                    H *= (s @ yk) / (yk @ yk)
+                    H_nova = False
+                H = update_inverse_hessian(H, s, yk)
+            theta, loss, grad = novo, loss_novo, grad_novo
+        elif k < MAX_LINE_SEARCH:
+            pass                                 # o orcamento acabou a meio da pesquisa
+        elif H_nova:
+            hist["stop_reason"] = "pesquisa linear"
+            parar = True
+        else:
+            H, H_nova = np.eye(p), True
+        elapsed += time.perf_counter() - start
+        theta_best = record_state(hist, slice(antes + 1, n_evals + 1), theta, theta_best,
+                                  loss, elapsed, net, Xva, Yva, opts)
+        if parar:
+            break
+    hist["n_grad_evals"] = n_evals
+    return theta_best, close_history(hist)
+
 
 # =====================================================================
 #  5. METRICAS (Joao: binarias | Pedro: multiclasse)
@@ -705,9 +970,514 @@ def predict_majority(y_tr, n):
 #  6. EXPERIENCIAS: afinacao, validacao cruzada, 30 seeds (Pedro)
 # =====================================================================
 
+# D e o dicionario de um dataset (ver build_ctg): X<s>, Y<s>, y<s> para s em
+# {tr, va, te}, mais X (n x d) antes de normalizar, y, itr, iva, d e K. K e o
+# numero de saidas da rede: 1 no problema binario, com Y<s> de forma (n x 1).
+#
+# T (resultado de uma afinacao): lrs (n_lr,); val_loss, best_epoch e diverged
+#   (n_lr x n_folds); median, q25 e q75 (n_lr,); i_best; best_lr; na_ponta.
+#
+# R (resultado das experiencias finais): R[(rede, algoritmo)] e um dicionario
+# em que a 1.a dimensao de cada vetor e a execucao:
+#   seeds, lr, sizes, n_params
+#   train_loss, val_loss, val_f1, time_s   (n_runs x epochs + 1), ver hist
+#   best_val_loss, best_epoch, n_grad_evals, elapsed_s, diverged, stop_reason
+#   cm (n_runs x classes x classes)   matriz de confusao no teste
+#   Zva, Zte (n_runs x n x K)         logits na validacao e no teste
+#   test_loss                         entropia cruzada no teste, SEM pesos
+#   accuracy, macro_f1, ... (n_runs,); precision, recall, f1 (n_runs x classes)
+
+ARCHS = {"A": [10], "B": [100], "C": [10] * 10}  # camadas escondidas do enunciado
+TRAINERS = {"gd": train_gd, "adam": train_adam, "bfgs": train_bfgs}
+ALG_NOMES = {"gd": "GD mini-lote", "adam": "Adam", "bfgs": "BFGS"}
+EPOCHS = 500                                     # orcamento em equivalentes de epoca
+SEEDS = range(1, 31)                             # 30 execucoes finais
+SEEDS_TUNE = range(101, 106)                     # afinacao: 1 seed por fold, fora de 1..30
+LR_GRIDS = {"gd": [0.003, 0.01, 0.03, 0.1, 0.3, 1.0],
+            "adam": [0.0001, 0.0003, 0.001, 0.003, 0.01, 0.03]}
+
+
+def layer_sizes(D, arch):
+    """Tamanhos das camadas [d, escondidas..., K] da rede arch ("A", "B" ou "C")."""
+    return [D["d"]] + ARCHS[arch] + [D["K"]]
+
+
+def make_targets(y, K):
+    """Alvo no formato da rede: (n x 1) com 0/1 se K = 1, one-hot (n x K) se K > 1."""
+    return y[:, None].astype(float) if K == 1 else one_hot(y, K)
+
+
+def class_weights(y_tr):
+    """Peso de cada classe, w_c = n / (K * n_c), calculado so com o treino.
+
+    As classes raras pesam mais, e a media dos pesos no treino e 1.
+    """
+    n_c = np.bincount(y_tr)
+    return len(y_tr) / (len(n_c) * n_c)
+
+
+def stratified_folds(y, k, seed=SEED):
+    """Divide os indices 0..n-1 em k folds com as proporcoes das classes de y.
+
+    Baralha cada classe e distribui-a a vez pelos folds. Cada classe comeca
+    onde a anterior acabou, para os folds ficarem do mesmo tamanho (+- 1).
+    Devolve uma lista de k vetores de indices, sem repeticoes entre eles.
+    """
+    rng = np.random.default_rng(seed)
+    fold = np.empty(len(y), dtype=int)
+    inicio = 0
+    for c in np.unique(y):
+        idx = rng.permutation(np.flatnonzero(y == c))
+        fold[idx] = (inicio + np.arange(len(idx))) % k
+        inicio += len(idx)
+    return [np.flatnonzero(fold == j) for j in range(k)]
+
+
+def build_folds(D, k=len(SEEDS_TUNE), seed=SEED):
+    """Prepara a validacao cruzada estratificada com o treino + validacao de D.
+
+    O teste nunca entra. Em cada fold, a normalizacao e recalculada so com as
+    linhas usadas para treinar. Devolve uma lista de k dicionarios com Xtr,
+    Ytr, ytr, Xva, Yva, yva, d e K (o fold j e a validacao do dicionario j).
+    """
+    base = np.concatenate([D["itr"], D["iva"]])
+    folds = []
+    for va in stratified_folds(D["y"][base], k, seed):
+        iva, itr = base[va], np.delete(base, va)
+        S = fit_scaler(D["X"][itr])
+        F = {"d": D["d"], "K": D["K"]}
+        for s, idx in (("tr", itr), ("va", iva)):
+            F["X" + s] = apply_scaler(D["X"][idx], S)
+            F["y" + s] = D["y"][idx]
+            F["Y" + s] = make_targets(D["y"][idx], D["K"])
+        folds.append(F)
+    return folds
+
+
+def tune_learning_rate(folds, arch, alg, lrs, epochs=EPOCHS):
+    """Afina a taxa de aprendizagem de um algoritmo numa rede.
+
+    Treina uma vez em cada fold por cada valor de lrs (o fold j usa a seed
+    SEEDS_TUNE[j]) e escolhe o valor com a MENOR MEDIANA da melhor perda de
+    validacao. A mediana nao e arrastada por uma repeticao que falhe.
+    Devolve T (descrito no inicio da seccao).
+    """
+    lrs = np.sort(np.asarray(lrs, dtype=float))
+    forma = (len(lrs), len(folds))
+    T = {"arch": arch, "alg": alg, "lrs": lrs, "val_loss": np.empty(forma),
+         "best_epoch": np.empty(forma, dtype=int), "diverged": np.empty(forma, dtype=bool)}
+    for j, (F, seed) in enumerate(zip(folds, SEEDS_TUNE, strict=True)):
+        theta0, net = init_params(layer_sizes(F, arch), seed)
+        for i, lr in enumerate(lrs):
+            _, h = TRAINERS[alg](theta0, net, F["Xtr"], F["Ytr"], F["Xva"], F["Yva"],
+                                 {"epochs": epochs, "lr": lr, "seed": seed})
+            T["val_loss"][i, j] = h["best_val_loss"]
+            T["best_epoch"][i, j] = h["best_epoch"]
+            T["diverged"][i, j] = h["diverged"]
+    T["q25"], T["median"], T["q75"] = np.percentile(T["val_loss"], [25, 50, 75], axis=1)
+    T["i_best"] = int(T["median"].argmin())
+    T["best_lr"] = float(lrs[T["i_best"]])
+    # numa ponta da grelha, o minimo verdadeiro pode estar fora dela
+    T["na_ponta"] = T["i_best"] in (0, len(lrs) - 1)
+    return T
+
+
+def tune_all(D, grids=LR_GRIDS, epochs=EPOCHS):
+    """Afina o GD e o Adam nas 3 redes, com validacao cruzada estratificada.
+
+    Devolve TUNE[(rede, algoritmo)] = T e avisa se algum valor escolhido ficou
+    numa ponta da grelha (nesse caso, convem alargar a grelha).
+    """
+    folds, TUNE = build_folds(D), {}
+    for arch in ARCHS:
+        for alg, lrs in grids.items():
+            start = time.perf_counter()
+            T = TUNE[arch, alg] = tune_learning_rate(folds, arch, alg, lrs, epochs)
+            print(f"rede {arch} {ALG_NOMES[alg]:13s} lr = {T['best_lr']:<7g} "
+                  f"CE mediana {T['median'][T['i_best']]:.4f} | "
+                  f"{time.perf_counter() - start:.0f} s"
+                  + ("  <- NA PONTA DA GRELHA" if T["na_ponta"] else ""))
+    return TUNE
+
+
+def tuning_table(TUNE):
+    """Todas as repeticoes da afinacao: melhor CE de validacao por valor e fold."""
+    linhas = []
+    for (arch, alg), T in TUNE.items():
+        for i, lr in enumerate(T["lrs"]):
+            linhas.append({"rede": arch, "algoritmo": ALG_NOMES[alg], "lr": lr,
+                           **{f"fold {j + 1}": v for j, v in enumerate(T["val_loss"][i])},
+                           "mediana": T["median"][i],
+                           "epoca mediana": np.median(T["best_epoch"][i]),
+                           "divergiram": T["diverged"][i].sum(),
+                           "escolhido": "<--" if i == T["i_best"] else ""})
+    return pd.DataFrame(linhas).set_index(["rede", "algoritmo", "lr"]).round(4)
+
+
+def run_experiments(D, TUNE, algs=tuple(TRAINERS), seeds=SEEDS, epochs=EPOCHS, weighted=False):
+    """Experiencias finais: treina cada rede com cada algoritmo, uma vez por seed.
+
+    TUNE      resultado de tune_all, de onde vem a taxa de cada combinacao
+    weighted  True = perda ponderada por classe (estudo do desequilibrio)
+    Na execucao k, todos os algoritmos partem dos MESMOS pesos iniciais, e o GD
+    e o Adam veem os mini-lotes pela mesma ordem. Com weighted, os pesos do
+    treino aplicam-se tambem a perda de validacao, para escolher o modelo pela
+    mesma perda que se minimiza. O teste so e avaliado no modelo devolvido.
+    Devolve R (descrito no inicio da seccao).
+    """
+    R = {}
+    w = class_weights(D["ytr"])
+    n_classes = len(w)
+    for arch in ARCHS:
+        start = time.perf_counter()
+        runs = {alg: [] for alg in algs}
+        for seed in seeds:
+            theta0, net = init_params(layer_sizes(D, arch), seed)
+            for alg in algs:
+                opts = {"epochs": epochs, "seed": seed}
+                if alg != "bfgs":
+                    opts["lr"] = TUNE[arch, alg]["best_lr"]
+                if weighted:
+                    opts.update(w_tr=w[D["ytr"]], w_va=w[D["yva"]])
+                theta, h = TRAINERS[alg](theta0, net, D["Xtr"], D["Ytr"],
+                                         D["Xva"], D["Yva"], opts)
+                Zte, _ = forward(theta, net, D["Xte"])
+                cm = confusion_matrix(D["yte"], predict_class(Zte), n_classes)
+                runs[alg].append({**h, **metrics_from_cm(cm), "cm": cm, "Zte": Zte,
+                                  "Zva": forward(theta, net, D["Xva"])[0],
+                                  "test_loss": loss_from_logits(Zte, D["Yte"], net)[0]})
+        for alg in algs:
+            E = {c: np.array([r[c] for r in runs[alg]]) for c in runs[alg][0]}
+            E.update(seeds=np.array(seeds), sizes=net["sizes"], n_params=net["n_params"],
+                     lr=np.nan if alg == "bfgs" else TUNE[arch, alg]["best_lr"])
+            R[arch, alg] = E
+        print(f"rede {arch}: {len(seeds)} execucoes x {len(algs)} algoritmo(s) em "
+              f"{time.perf_counter() - start:.0f} s")
+    return R
+
+
+def best_algorithm(R, arch):
+    """Algoritmo com a menor mediana da perda de VALIDACAO na rede arch (nao usa o teste)."""
+    algs = [alg for a, alg in R if a == arch]
+    return min(algs, key=lambda alg: np.median(R[arch, alg]["best_val_loss"]))
+
+
+def runs_table(R):
+    """Uma linha por execucao: perdas, metricas de teste, custo e forma como parou.
+
+    "epoca F1" e a epoca com maior macro-F1 de validacao, para comparar com a
+    escolhida pela perda ("best_epoch"). "sem prever" conta as classes que o
+    modelo nunca previu no teste (2 no CTG = so preve uma classe).
+    """
+    numeros = ["best_val_loss", "test_loss", "accuracy", "balanced_accuracy", "macro_precision",
+               "macro_recall", "macro_f1", "micro_f1", "weighted_f1", "best_epoch",
+               "n_grad_evals", "elapsed_s", "diverged", "stop_reason"]
+    partes = []
+    for (arch, alg), E in R.items():
+        T = pd.DataFrame({c: E[c] for c in numeros})
+        T.insert(0, "seed", E["seeds"])
+        T["epoca F1"] = E["val_f1"].argmax(axis=1)
+        T["sem prever"] = (E["cm"].sum(axis=1) == 0).sum(axis=1)
+        for nome in ("precision", "recall", "f1"):
+            for c in range(E[nome].shape[1]):
+                T[f"{nome}_{c}"] = E[nome][:, c]
+        T.insert(0, "algoritmo", ALG_NOMES[alg])
+        T.insert(0, "rede", arch)
+        partes.append(T)
+    return pd.concat(partes).set_index(["rede", "algoritmo", "seed"]).round(4)
+
+
+def history_table(R, qual="val_loss", passo=50):
+    """Perda (ou val_f1) de cada execucao, de passo em passo equivalentes de epoca."""
+    partes = []
+    for (arch, alg), E in R.items():
+        pos = np.arange(0, E[qual].shape[1], passo)
+        T = pd.DataFrame(E[qual][:, pos], columns=pos)
+        T.insert(0, "seed", E["seeds"])
+        T.insert(0, "algoritmo", ALG_NOMES[alg])
+        T.insert(0, "rede", arch)
+        partes.append(T)
+    return pd.concat(partes).set_index(["rede", "algoritmo", "seed"]).round(4)
+
+
+def mean_std(v):
+    """Texto "media ± desvio-padrao" (amostral) de um vetor de execucoes."""
+    return f"{np.mean(v):.3f} ± {np.std(v, ddof=1):.3f}"
+
+
+def summary_table(R):
+    """Tabela principal: accuracy e macro-F1 de teste e tempo, por rede e algoritmo."""
+    linhas = {}
+    for (arch, alg), E in R.items():
+        f = E["macro_f1"]
+        linhas[arch, ALG_NOMES[alg]] = {
+            "accuracy": mean_std(E["accuracy"]), "macro-F1": mean_std(f),
+            "mediana": f"{np.median(f):.3f}", "melhor": f"{f.max():.3f}",
+            "pior": f"{f.min():.3f}", "tempo medio (s)": f"{E['elapsed_s'].mean():.2f}"}
+    return pd.DataFrame(linhas).T.rename_axis(["rede", "algoritmo"])
+
+
+def metrics_summary(R, classes):
+    """Segunda tabela: as restantes metricas de teste, em media ± desvio-padrao."""
+    linhas = {}
+    for (arch, alg), E in R.items():
+        L = {"CE teste": mean_std(E["test_loss"])}
+        for m in ("balanced_accuracy", "macro_precision", "macro_recall", "micro_precision",
+                  "micro_recall", "micro_f1", "weighted_f1"):
+            L[m] = mean_std(E[m])
+        for nome in ("precision", "recall", "f1"):
+            for c, classe in enumerate(classes):
+                L[f"{nome} {classe}"] = mean_std(E[nome][:, c])
+        L["aval. gradiente"] = f"{E['n_grad_evals'].mean():.0f}"
+        L["divergiram"] = str(E["diverged"].sum())
+        linhas[arch, ALG_NOMES[alg]] = L
+    return pd.DataFrame(linhas)
+
+
+def imbalance_table(R, Rw, classes):
+    """Compara as execucoes sem pesos (R) com as execucoes com pesos de classe (Rw).
+
+    So entram as combinacoes que existem em Rw. Mostra tambem a precisao e o
+    recall das classes minoritarias (todas menos a mais frequente no teste).
+    """
+    linhas = {}
+    for (arch, alg) in Rw:
+        for nome, E in (("sem pesos", R[arch, alg]), ("com pesos", Rw[arch, alg])):
+            maior = E["cm"][0].sum(axis=1).argmax()
+            L = {m: mean_std(E[m]) for m in ("accuracy", "balanced_accuracy", "macro_f1")}
+            for c, classe in enumerate(classes):
+                if c != maior:
+                    L["precision " + classe] = mean_std(E["precision"][:, c])
+                    L["recall " + classe] = mean_std(E["recall"][:, c])
+            linhas[arch, ALG_NOMES[alg], nome] = L
+    return pd.DataFrame(linhas).T.rename_axis(["rede", "algoritmo", "perda"])
+
+
+def reference_models(D, classes):
+    """Modelos de referencia no teste: classe maioritaria e regressao logistica.
+
+    A regressao logistica (binaria ou multinomial) e a do scikit-learn, sem
+    regularizacao na pratica (C muito grande), como as redes, e com as mesmas
+    entradas. Aparece com e sem pesos de classe (os mesmos de class_weights).
+    Devolve (tabela, REF), com REF[nome] = metricas de metrics_from_cm.
+    """
+    prev = {"classe maioritaria": predict_majority(D["ytr"], len(D["yte"]))}
+    for nome, pesos in (("regressao logistica", None),
+                        ("regressao logistica c/ pesos", "balanced")):
+        modelo = LogisticRegression(C=1e10, class_weight=pesos, max_iter=10000)
+        prev[nome] = modelo.fit(D["Xtr"], D["ytr"]).predict(D["Xte"])
+    REF = {nome: metrics_from_cm(confusion_matrix(D["yte"], p, len(classes)))
+           for nome, p in prev.items()}
+    T = pd.DataFrame({nome: {**{m: M[m] for m in ("accuracy", "balanced_accuracy", "macro_f1")},
+                             **{f"{m} {c}": M[m][i] for m in ("precision", "recall")
+                                for i, c in enumerate(classes)}}
+                      for nome, M in REF.items()}).T
+    return T.round(3), REF
+
 # =====================================================================
 #  7. GRAFICOS
 # =====================================================================
+
+ALG_CORES = {"gd": "#257de0", "adam": "#f47230", "bfgs": "#00b894"}
+ARCH_CORES = {"A": "#6a4ce2", "B": "#ee7fac", "C": "#008a17"}
+ARCH_MARCAS = {"A": "o", "B": "s", "C": "^"}
+
+
+def clean_axis(ax):
+    """Tira as linhas de cima e da direita do eixo e poe uma grelha leve atras."""
+    ax.spines[["top", "right"]].set_visible(False)
+    ax.grid(True, axis="y", color="0.9", lw=0.8)
+    ax.set_axisbelow(True)
+
+
+def log_ticks(ax, lo, hi):
+    """Limites [lo, hi] e marcas com numero num eixo vertical logaritmico.
+
+    Sem isto, quando o eixo cabe dentro de uma decada quase nao ha numeros.
+    """
+    marcas = np.array([m * 10.0 ** e for e in range(-8, 4) for m in (1, 2, 3, 5, 7)])
+    marcas = marcas[(marcas >= lo) & (marcas <= hi)]
+    if len(marcas) > 7:                          # muitas decadas: so 1, 10, 100...
+        marcas = marcas[np.isclose(np.log10(marcas) % 1, 0)]
+    ax.set_yscale("log")
+    ax.set_ylim(lo, hi)
+    ax.set_yticks(marcas, [f"{m:g}" for m in marcas])
+    ax.minorticks_off()
+
+
+def plot_tuning(TUNE, titulo, nome, guardar=True):
+    """Afinacao: mediana e quartis da CE de validacao contra a taxa de aprendizagem.
+
+    Um grafico por algoritmo e uma linha por rede; o circulo grande marca o
+    valor escolhido. Os valores acima do grafico ficam encostados ao topo.
+    """
+    algs = list(dict.fromkeys(alg for _, alg in TUNE))
+    lo = 0.93 * min(T["q25"].min() for T in TUNE.values())
+    hi = 5 * min(T["median"].min() for T in TUNE.values())
+    fig, axs = plt.subplots(1, len(algs), figsize=(5.5 * len(algs), 4.2),
+                            sharey=True, squeeze=False)
+    for ax, alg in zip(axs[0], algs):
+        for k, arch in enumerate(ARCHS):
+            T, cor = TUNE[arch, alg], ARCH_CORES[arch]
+            x = T["lrs"] * 1.06 ** (k - 1)       # pequeno desvio: barras lado a lado
+            med = np.minimum(T["median"], hi)
+            ax.plot(x, med, marker=ARCH_MARCAS[arch], color=cor, lw=2, ms=6,
+                    label=f"rede {arch} (lr = {T['best_lr']:g})")
+            ax.vlines(x, T["q25"], np.minimum(T["q75"], hi), color=cor, lw=1.5, alpha=0.6)
+            ax.plot(x[T["i_best"]], med[T["i_best"]], "o", ms=15, mfc="none", mec=cor, mew=2)
+        clean_axis(ax)
+        ax.set_xscale("log")
+        log_ticks(ax, lo, hi)
+        ax.set_xlabel("Taxa de aprendizagem")
+        ax.set_title(f"{titulo}: {ALG_NOMES[alg]}")
+        ax.legend(frameon=False, fontsize=9)
+    axs[0, 0].set_ylabel("CE de validacao (mediana dos folds)")
+    fig.tight_layout()
+    if guardar:
+        save_fig(fig, nome)
+    plt.show()
+
+
+def plot_training_curves(R, arch, titulo, nome, eixo="epocas", guardar=True):
+    """Perda de treino e de validacao dos algoritmos na rede arch.
+
+    Linha = mediana das execucoes; faixa = intervalo interquartil.
+    eixo "epocas" usa equivalentes de epoca (igual custo) e "tempo" usa segundos
+    (mediana das execucoes). A bola marca a mediana da epoca do modelo devolvido.
+    """
+    fig, axs = plt.subplots(1, 2, figsize=(12, 4.3), sharey=True)
+    lo, hi = np.inf, 0.0
+    for ax, qual, parte in zip(axs, ("train_loss", "val_loss"), ("treino", "validacao")):
+        for alg, cor in ALG_CORES.items():
+            if (arch, alg) not in R:
+                continue
+            E = R[arch, alg]
+            # interpolar entre dois infinitos (execucoes divergidas) da NaN: volta a infinito
+            with np.errstate(invalid="ignore"):
+                Q = np.percentile(E[qual], [25, 50, 75], axis=0)
+            q1, med, q3 = np.where(np.isnan(Q), np.inf, Q)
+            x = (np.median(E["time_s"], axis=0) if eixo == "tempo"
+                 else np.arange(E[qual].shape[1]))
+            ax.fill_between(x, q1, q3, color=cor, alpha=0.2, lw=0)
+            ax.plot(x, med, color=cor, lw=1.5, label=ALG_NOMES[alg])
+            i = int(np.median(E["best_epoch"]))
+            ax.plot(x[i], med[i], "o", color=cor, ms=8, mec="w", mew=1.5, zorder=3)
+            lo = min(lo, q1[q1 > 0].min())
+            hi = max(hi, q3[np.isfinite(q3)].max())
+        ax.set_title(f"{titulo}, rede {arch}: {parte}")
+        ax.set_xlabel("Tempo de treino (s)" if eixo == "tempo" else "Equivalentes de epoca")
+        clean_axis(ax)
+    lo = max(lo, 1e-6)                           # treino quase perfeito: nao esmagar o resto
+    for ax in axs:
+        log_ticks(ax, 0.85 * lo, 1.15 * hi)
+    axs[0].set_ylabel("Entropia cruzada (mediana e IQR)")
+    fig.legend(*axs[0].get_legend_handles_labels(), loc="lower center", ncol=3, frameon=False)
+    fig.tight_layout(rect=(0, 0.06, 1, 1))
+    if guardar:
+        save_fig(fig, nome)
+    plt.show()
+
+
+def plot_confusion(R, classes, titulo, nome, guardar=True):
+    """Matrizes de confusao no teste, normalizadas por linha (media das execucoes).
+
+    Uma linha por rede e uma coluna por algoritmo. A diagonal e o recall.
+    """
+    archs = list(dict.fromkeys(a for a, _ in R))
+    algs = list(dict.fromkeys(alg for _, alg in R))
+    fig, axs = plt.subplots(len(archs), len(algs), squeeze=False,
+                            figsize=(3.6 * len(algs) + 0.6, 3.3 * len(archs) + 0.5))
+    for i, arch in enumerate(archs):
+        for j, alg in enumerate(algs):
+            ax, cm = axs[i, j], R[arch, alg]["cm"]
+            P = safe_div(cm, cm.sum(axis=2, keepdims=True)).mean(axis=0)
+            ax.imshow(P, cmap="Blues", vmin=0, vmax=1)
+            for r in range(len(classes)):
+                for c in range(len(classes)):
+                    ax.text(c, r, f"{100 * P[r, c]:.1f}%", ha="center", va="center",
+                            color="w" if P[r, c] > 0.55 else "k")
+            ax.set_xticks(range(len(classes)), classes, fontsize=8)
+            ax.set_yticks(range(len(classes)), classes if j == 0 else [""] * len(classes),
+                          fontsize=8)
+            ax.set_title(f"Rede {arch}, {ALG_NOMES[alg]}", fontsize=10)
+            if j == 0:
+                ax.set_ylabel("Classe real")
+            if i == len(archs) - 1:
+                ax.set_xlabel("Classe prevista")
+    fig.suptitle(titulo)
+    fig.tight_layout()
+    if guardar:
+        save_fig(fig, nome)
+    plt.show()
+
+
+def plot_class_bars(R, classes, titulo, nome, guardar=True):
+    """Precisao, recall e F1 de cada classe no teste (media e desvio das execucoes).
+
+    Cada rede aparece com o seu melhor algoritmo, escolhido na validacao.
+    """
+    fig, axs = plt.subplots(1, 3, figsize=(13, 4.2), sharey=True)
+    x = np.arange(len(classes))
+    for ax, metrica, texto in zip(axs, ("precision", "recall", "f1"), ("Precisao", "Recall", "F1")):
+        for k, arch in enumerate(ARCHS):
+            alg = best_algorithm(R, arch)
+            v = R[arch, alg][metrica]
+            pos = x + 0.27 * (k - 1)
+            ax.bar(pos, v.mean(axis=0), 0.25, color=ARCH_CORES[arch],
+                   label=f"rede {arch}, {ALG_NOMES[alg]}")
+            ax.errorbar(pos, v.mean(axis=0), v.std(axis=0, ddof=1), fmt="none",
+                        ecolor="0.25", lw=1, capsize=2)
+            for p, m in zip(pos, v.mean(axis=0)):
+                ax.text(p, 0.02, f"{m:.2f}", ha="center", va="bottom", rotation=90,
+                        fontsize=8, color="k" if arch == "B" else "w")
+        clean_axis(ax)
+        ax.set_xticks(x, classes)
+        ax.set_ylim(0, 1.05)
+        ax.set_title(texto)
+    axs[0].set_ylabel("Teste (media das execucoes)")
+    fig.suptitle(titulo)
+    fig.legend(*axs[0].get_legend_handles_labels(), loc="lower center", ncol=3, frameon=False)
+    fig.tight_layout(rect=(0, 0.06, 1, 1))
+    if guardar:
+        save_fig(fig, nome)
+    plt.show()
+
+
+def plot_imbalance(R, Rw, classes, titulo, nome, guardar=True):
+    """Metricas de teste sem pesos (R) e com pesos de classe (Rw), um grafico por rede.
+
+    Barras = media das execucoes; tracos = desvio-padrao. Se Rw tiver varios
+    algoritmos, mostra o melhor de cada rede na validacao, sem pesos.
+    """
+    archs = list(dict.fromkeys(a for a, _ in Rw))
+    fig, axs = plt.subplots(1, len(archs), figsize=(4.8 * len(archs), 4.8),
+                            sharey=True, squeeze=False)
+    nomes = (["accuracy", "balanced\naccuracy", "macro-F1"]
+             + [f"{m}\n{c}" for c in classes for m in ("precisao", "recall")])
+    x = np.arange(len(nomes))
+    for ax, arch in zip(axs[0], archs):
+        alg = best_algorithm({k: R[k] for k in Rw}, arch)
+        for k, (texto, E, cor) in enumerate((("sem pesos", R[arch, alg], "0.7"),
+                                             ("com pesos", Rw[arch, alg], "#257de0"))):
+            v = np.column_stack([E["accuracy"], E["balanced_accuracy"], E["macro_f1"]]
+                                + [E[m][:, c] for c in range(len(classes))
+                                   for m in ("precision", "recall")])
+            pos = x + 0.41 * (k - 0.5)
+            ax.bar(pos, v.mean(axis=0), 0.38, color=cor, label=texto)
+            ax.errorbar(pos, v.mean(axis=0), v.std(axis=0, ddof=1), fmt="none",
+                        ecolor="0.25", lw=1, capsize=2)
+        clean_axis(ax)
+        ax.set_xticks(x, nomes, rotation=90, fontsize=8)
+        ax.set_ylim(0, 1.05)
+        ax.set_title(f"Rede {arch}, {ALG_NOMES[alg]}")
+    axs[0, 0].set_ylabel("Teste (media das execucoes)")
+    fig.suptitle(titulo)
+    fig.legend(*axs[0, 0].get_legend_handles_labels(), loc="lower center", ncol=2, frameon=False)
+    fig.tight_layout(rect=(0, 0.06, 1, 1))
+    if guardar:
+        save_fig(fig, nome)
+    plt.show()
+
 
 def draw_boxplot(ax, grupos, nomes, cores=None):
     """Desenha caixas de bigodes (regra 1.5*IQR) sem usar plt.boxplot.
