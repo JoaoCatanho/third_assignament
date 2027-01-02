@@ -1207,6 +1207,8 @@ def apply_threshold(R, D):
                          "ap": average_precision(D["yte"], Zte[:, 0]),
                          "limiar": 1.0 / (1.0 + np.exp(-lim))})
         novo = {c: np.array([r[c] for r in runs]) for c in runs[0]}
+        novo.update(f1_05=E["f1"][:, 1], precision_05=E["precision"][:, 1],
+            recall_05=E["recall"][:, 1], bal_acc_05=E["balanced_accuracy"])
         R2[chave] = {**E, **novo}
     return R2
 
@@ -1216,6 +1218,8 @@ def binary_table(R2):
     for (arch, alg), E in R2.items():
         linhas[arch, ALG_NOMES[alg]] = {
             "ROC-AUC": mean_std(E["auc"]), "AP": mean_std(E["ap"]),
+            "F1 yes (0,5)": mean_std(E["f1_05"]),
+            "recall yes (0,5)": mean_std(E["recall_05"]),
             "F1 yes": mean_std(E["f1"][:, 1]),
             "precision yes": mean_std(E["precision"][:, 1]),
             "recall yes": mean_std(E["recall"][:, 1]),
@@ -1236,7 +1240,7 @@ def plot_box_metric(R2, metrica, titulo, nome, guardar=True):
     fig, ax = plt.subplots(figsize=(1.2 * len(chaves) + 1, 4.5))
     draw_boxplot(ax, valores, nomes, cores=[cores[alg] for _, alg in chaves])
     ax.tick_params(axis="x", labelsize=8)
-    ax.set_ylabel(metrica.upper() if metrica != "f1" else "F1 (yes)")
+    ax.set_ylabel({"auc": "ROC-AUC", "ap": "AP", "f1": "F1 (yes)", "macro_f1": "macro-F1"}[metrica])
     ax.set_title(titulo)
     clean_axis(ax)
     fig.tight_layout()
