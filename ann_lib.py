@@ -45,7 +45,6 @@ def load_bank(path):
     y = (df["y"] == "yes").astype(int).to_numpy()
     return {"X": X, "y": y, "num_cols": list(BANK_NUM), "cat_cols": list(BANK_CAT)}
 
-
 def describe_banco(B):
     """Inspecao inicial do Bank. Imprime e devolve um resumo."""
     X, y = B["X"], B["y"]
@@ -363,7 +362,6 @@ def recordings_ctg(C):
             "rows_repeated": int(varias.sum()), "overlaps": sobrepostos, "mixed": mistas}
 
 
-
 def save_fig(fig, nome):
     """Guarda a figura em FIG_DIR/nome (cria a pasta se for preciso)."""
     os.makedirs(FIG_DIR, exist_ok=True)
@@ -663,6 +661,7 @@ def leakage_ctg(C, D):
 #  3. REDE: inicializacao, forward, perdas, backprop (Joao)
 # =====================================================================
 
+# pesos iniciais de Glorot
 def init_params(sizes, seed):
     """Inicializacao de Glorot (uniforme). Biases a zero.
 
@@ -683,6 +682,7 @@ def init_params(sizes, seed):
            "n_params": theta.size}
     return theta, net
 
+# mete em Matrizes
 def unpack_params(theta, net):
     """Desfaz o theta: devolve a lista [(W1, b1), (W2, b2), ...]."""
     camadas, i = [], 0
@@ -1143,7 +1143,7 @@ def predict_majority(y_tr, n):
     return np.full(n, np.bincount(y_tr).argmax())
 
 def roc_curve(y, score):
-    """Curva ROC feita a mao. Devolve (fpr, tpr, limiares).
+    """Curva ROC. Devolve (fpr, tpr, limiares).
 
     Ordena os exemplos do score mais alto para o mais baixo e, em cada
     limiar distinto, conta os verdadeiros e os falsos positivos acumulados.
@@ -1187,6 +1187,92 @@ def best_threshold(y, score):
     i = int(np.argmax(f1))
     return float(limiares[i]), float(f1[i])
 
+def apply_threshold(R, D):
+    """Problema binario: refaz as metricas de teste com o limiar escolhido na validacao.
+
+    Para cada execucao, escolhe o limiar que maximiza o F1 da classe positiva
+    nos logits de VALIDACAO (Zva) e aplica-o sem mudancas ao teste (Zte).
+    Junta tambem a ROC-AUC e a AP de teste, que nao dependem do limiar.
+    Devolve um R novo com as mesmas chaves (cm, accuracy, f1, ...), agora com
+    o limiar, mais auc, ap e limiar (em probabilidade). O R original nao muda.
+    """
+    R2 = {}
+    for chave, E in R.items():
+        runs = []
+        for Zva, Zte in zip(E["Zva"], E["Zte"]):
+            lim, _ = best_threshold(D["yva"], Zva[:, 0])
+            cm = confusion_matrix(D["yte"], (Zte[:, 0] >= lim).astype(int), 2)
+            runs.append({**metrics_from_cm(cm), "cm": cm,
+                         "auc": roc_auc(D["yte"], Zte[:, 0]),
+                         "ap": average_precision(D["yte"], Zte[:, 0]),
+                         "limiar": 1.0 / (1.0 + np.exp(-lim))})
+        novo = {c: np.array([r[c] for r in runs]) for c in runs[0]}
+        R2[chave] = {**E, **novo}
+    return R2
+
+def binary_table(R2):
+    """Tabela do Bank: metricas de teste (media ± desvio) com o limiar da validacao."""
+    linhas = {}
+    for (arch, alg), E in R2.items():
+        linhas[arch, ALG_NOMES[alg]] = {
+            "ROC-AUC": mean_std(E["auc"]), "AP": mean_std(E["ap"]),
+            "F1 yes": mean_std(E["f1"][:, 1]),
+            "precision yes": mean_std(E["precision"][:, 1]),
+            "recall yes": mean_std(E["recall"][:, 1]),
+            "balanced acc.": mean_std(E["balanced_accuracy"]),
+            "limiar": mean_std(E["limiar"]),
+            "tempo medio (s)": f"{E['elapsed_s'].mean():.2f}"}
+    return pd.DataFrame(linhas).T.rename_axis(["rede", "algoritmo"])
+
+def plot_box_metric(R2, metrica, titulo, nome, guardar=True):
+    """Caixas de bigodes (feitas a mao) de uma metrica de teste nas 30 execucoes.
+
+    metrica: "auc", "ap" ou "f1" (F1 da classe positiva).
+    """
+    cores = {"gd": "0.6", "adam": "C0", "bfgs": "C3"}
+    chaves = list(R2)
+    valores = [R2[k][metrica][:, 1] if metrica == "f1" else R2[k][metrica] for k in chaves]
+    nomes = [f"{a}\n{ALG_NOMES[alg]}" for a, alg in chaves]
+    fig, ax = plt.subplots(figsize=(1.2 * len(chaves) + 1, 4.5))
+    draw_boxplot(ax, valores, nomes, cores=[cores[alg] for _, alg in chaves])
+    ax.tick_params(axis="x", labelsize=8)
+    ax.set_ylabel(metrica.upper() if metrica != "f1" else "F1 (yes)")
+    ax.set_title(titulo)
+    clean_axis(ax)
+    fig.tight_layout()
+    if guardar:
+        save_fig(fig, nome)
+    plt.show()
+
+def plot_roc_pr(R2, D, titulo, nome, guardar=True):
+    """Curvas ROC e PR de teste (feitas a mao), uma por rede.
+
+    Em cada rede usa o algoritmo com menor mediana da perda de validacao e,
+    dentro dele, a execucao com a perda de validacao mediana.
+    """
+    fig, (a1, a2) = plt.subplots(1, 2, figsize=(11, 4.5))
+    for arch in dict.fromkeys(a for a, _ in R2):
+        alg = best_algorithm(R2, arch)
+        E = R2[arch, alg]
+        k = int(np.argsort(E["best_val_loss"])[len(E["best_val_loss"]) // 2])
+        s = E["Zte"][k][:, 0]
+        fpr, tpr, _ = roc_curve(D["yte"], s)
+        prec, rec, _ = pr_curve(D["yte"], s)
+        rotulo = f"Rede {arch}, {ALG_NOMES[alg]}"
+        a1.plot(fpr, tpr, label=f"{rotulo} (AUC {E['auc'][k]:.3f})")
+        a2.step(rec, prec, where="post", label=f"{rotulo} (AP {E['ap'][k]:.3f})")
+    a1.plot([0, 1], [0, 1], "k--", lw=1, label="aleatorio")
+    a2.axhline(D["yte"].mean(), color="k", ls="--", lw=1, label="aleatorio")
+    a1.set(xlabel="FPR", ylabel="TPR (recall)", title="ROC (teste)")
+    a2.set(xlabel="Recall", ylabel="Precision", title="Precision-recall (teste)")
+    for ax in (a1, a2):
+        ax.legend(fontsize=8)
+        clean_axis(ax)
+    fig.suptitle(titulo)
+    fig.tight_layout()
+    if guardar:
+        save_fig(fig, nome)
+    plt.show()
 # =====================================================================
 #  6. EXPERIENCIAS: afinacao, validacao cruzada, 30 seeds (Pedro)
 # =====================================================================
